@@ -1,0 +1,257 @@
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    net::IpAddr,
+    sync::{atomic::AtomicBool, Arc},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum JobState {
+    Requested,
+    Validated,
+    Scheduled,
+    Provisioning,
+    Running,
+    Collecting,
+    Destroyed,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Destroyed | Self::Failed | Self::Cancelled)
+    }
+
+    fn can_transition(self, to: Self) -> bool {
+        match (self, to) {
+            (Self::Requested, Self::Validated)
+            | (Self::Validated, Self::Scheduled)
+            | (Self::Scheduled, Self::Provisioning)
+            | (Self::Provisioning, Self::Running)
+            | (Self::Running, Self::Collecting)
+            | (Self::Collecting, Self::Destroyed) => true,
+            (from, Self::Cancelled) if !from.is_terminal() => true,
+            (
+                Self::Requested
+                | Self::Validated
+                | Self::Scheduled
+                | Self::Provisioning
+                | Self::Running
+                | Self::Collecting,
+                Self::Failed,
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Target {
+    pub host: IpAddr,
+    pub ports: Vec<u16>,
+    pub criticality: String,
+    pub authorization_ref: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Budget {
+    pub max_tokens: u64,
+    pub deadline_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CreateRequest {
+    pub investigation_id: Option<String>,
+    pub tenant_id: String,
+    pub target: Target,
+    pub budget: Budget,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Event {
+    pub at_ms: u64,
+    pub state: JobState,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct JobResult {
+    pub boot_ms: u64,
+    pub reachable: bool,
+    pub target_reply: String,
+    pub egress_blocked: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Job {
+    pub id: String,
+    pub tenant_id: String,
+    pub target: Target,
+    pub budget: Budget,
+    pub state: JobState,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub events: Vec<Event>,
+    pub result: Option<JobResult>,
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    pub fn new(id: String, request: &CreateRequest) -> Self {
+        let now = now_ms();
+        Self {
+            id,
+            tenant_id: request.tenant_id.clone(),
+            target: request.target.clone(),
+            budget: request.budget.clone(),
+            state: JobState::Requested,
+            created_at_ms: now,
+            updated_at_ms: now,
+            events: vec![Event {
+                at_ms: now,
+                state: JobState::Requested,
+                detail: "request accepted".into(),
+            }],
+            result: None,
+            error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn validate(&self, id: &str) -> Result<()> {
+        if id.is_empty() || id.len() > 64 {
+            bail!("investigation_id must be 1..=64 characters");
+        }
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            bail!("investigation_id may only contain letters, digits, '.', '-' and '_'");
+        }
+        if self.tenant_id.trim().is_empty() {
+            bail!("tenant_id is required");
+        }
+        if self.target.ports.is_empty() {
+            bail!("target.ports must contain at least one port");
+        }
+        if self.target.ports.contains(&0) {
+            bail!("target.ports must be 1..=65535");
+        }
+        if self.target.criticality.trim().is_empty() {
+            bail!("target.criticality is required");
+        }
+        if self.target.authorization_ref.trim().is_empty() {
+            bail!("target.authorization_ref is required");
+        }
+        if self.target.host.is_unspecified() || self.target.host.is_multicast() {
+            bail!("target.host must be a concrete unicast address");
+        }
+        if self.budget.max_tokens == 0 {
+            bail!("budget.max_tokens must be greater than zero");
+        }
+        if self.budget.deadline_seconds == 0 {
+            bail!("budget.deadline_seconds must be greater than zero");
+        }
+        Ok(())
+    }
+
+    pub fn transition(&mut self, to: JobState, detail: String) -> Result<()> {
+        if !self.state.can_transition(to) {
+            bail!("invalid transition {:?} -> {:?}", self.state, to);
+        }
+        self.state = to;
+        self.updated_at_ms = now_ms();
+        self.events.push(Event {
+            at_ms: self.updated_at_ms,
+            state: to,
+            detail,
+        });
+        Ok(())
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> CreateRequest {
+        CreateRequest {
+            investigation_id: None,
+            tenant_id: "acme".into(),
+            target: Target {
+                host: "203.0.113.10".parse().unwrap(),
+                ports: vec![443],
+                criticality: "high".into(),
+                authorization_ref: "authz-1".into(),
+            },
+            budget: Budget {
+                max_tokens: 1000,
+                deadline_seconds: 60,
+            },
+        }
+    }
+
+    #[test]
+    fn lifecycle_accepts_happy_path() {
+        let mut job = Job::new("inv-1".into(), &request());
+        for next in [
+            JobState::Validated,
+            JobState::Scheduled,
+            JobState::Provisioning,
+            JobState::Running,
+            JobState::Collecting,
+            JobState::Destroyed,
+        ] {
+            job.transition(next, "test".into()).unwrap();
+        }
+        assert_eq!(job.state, JobState::Destroyed);
+        assert!(job.state.is_terminal());
+    }
+
+    #[test]
+    fn terminal_state_cannot_restart() {
+        let mut job = Job::new("inv-1".into(), &request());
+        job.transition(JobState::Cancelled, "test".into()).unwrap();
+        assert!(job.transition(JobState::Running, "test".into()).is_err());
+    }
+
+    #[test]
+    fn cancellation_allowed_from_non_terminal() {
+        let mut job = Job::new("inv-1".into(), &request());
+        job.transition(JobState::Validated, "test".into()).unwrap();
+        job.transition(JobState::Cancelled, "test".into()).unwrap();
+        assert_eq!(job.state, JobState::Cancelled);
+    }
+
+    #[test]
+    fn validation_rejects_bad_requests() {
+        let job = Job::new("inv-1".into(), &request());
+        assert!(job.validate("inv-1").is_ok());
+
+        let mut bad = job.clone();
+        bad.target.ports.clear();
+        assert!(bad.validate("inv-1").is_err());
+
+        let mut bad = job.clone();
+        bad.budget.max_tokens = 0;
+        assert!(bad.validate("inv-1").is_err());
+
+        let mut bad = job.clone();
+        bad.target.host = "0.0.0.0".parse().unwrap();
+        assert!(bad.validate("inv-1").is_err());
+
+        assert!(job.validate("has spaces").is_err());
+    }
+}
