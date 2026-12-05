@@ -1,5 +1,6 @@
 use crate::{
     api::AppState,
+    events,
     evidence::{self, ControlEvent, Manifest, NetworkPolicy, TokenSummary},
     inference::ProxyConfig,
     job::{now_ms, Job, JobResult, JobState},
@@ -47,6 +48,9 @@ pub fn spawn(state: AppState, job: Arc<Mutex<Job>>) {
                 let _ = guard.transition(to, message);
             }
         }
+        let snapshot = guard.clone();
+        drop(guard);
+        events::publish(&state, "investigation.updated", &snapshot);
     });
 }
 
@@ -77,7 +81,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
     )
     .with_context(|| format!("write journal in {}", work_dir.display()))?;
 
-    let evidence_dir = state.cfg.evidence.join(&id);
+    let evidence_dir = state.cfg.evidence.join(&tenant_id).join(&id);
     let _ = fs::remove_dir_all(&evidence_dir);
     fs::create_dir_all(&evidence_dir)
         .with_context(|| format!("create evidence dir {}", evidence_dir.display()))?;
@@ -86,7 +90,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
 
     let mut control = Vec::new();
 
-    transition(job, JobState::Provisioning, "creating microVM").await?;
+    transition(state, job, JobState::Provisioning, "creating microVM").await?;
     let mut vm = Vm::boot(&state.cfg, &id, &target, Some(&image)).await?;
 
     if cancel.load(Ordering::SeqCst) {
@@ -100,6 +104,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
     }
 
     transition(
+        state,
         job,
         JobState::Running,
         format!("guest ready in {} ms", boot.as_millis()),
@@ -188,7 +193,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         bail!("cancelled while running");
     }
 
-    transition(job, JobState::Collecting, "collecting evidence").await?;
+    transition(state, job, JobState::Collecting, "collecting evidence").await?;
     let sandbox = vm.sandbox();
     vm.shutdown();
 
@@ -210,6 +215,11 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         investigation_id: id.clone(),
         tenant_id,
         target: serde_json::to_value(&target)?,
+        finding: journal
+            .finding
+            .clone()
+            .map(serde_json::to_value)
+            .transpose()?,
         network_policy: NetworkPolicy {
             default_action: "drop".into(),
             allowed,
@@ -312,6 +322,17 @@ fn rootfs_hashes(rootfs: &Path) -> (Option<String>, Option<String>) {
     )
 }
 
-async fn transition(job: &Arc<Mutex<Job>>, to: JobState, detail: impl Into<String>) -> Result<()> {
-    job.lock().await.transition(to, detail.into())
+async fn transition(
+    state: &AppState,
+    job: &Arc<Mutex<Job>>,
+    to: JobState,
+    detail: impl Into<String>,
+) -> Result<()> {
+    let snapshot = {
+        let mut guard = job.lock().await;
+        guard.transition(to, detail.into())?;
+        guard.clone()
+    };
+    events::publish(state, "investigation.updated", &snapshot);
+    Ok(())
 }

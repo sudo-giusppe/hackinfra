@@ -1,6 +1,9 @@
-use crate::inference::Provider;
+use crate::{
+    inference::Provider,
+    quota::{self, TenantQuota},
+};
 use anyhow::{bail, Context, Result};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, time::Duration};
 
 #[derive(Clone)]
 pub struct Config {
@@ -14,6 +17,15 @@ pub struct Config {
     pub bind: SocketAddr,
     pub max_concurrent: usize,
     pub providers: Vec<Provider>,
+    pub default_quota: TenantQuota,
+    pub tenants: HashMap<String, TenantQuota>,
+    pub callback_url: Option<String>,
+}
+
+impl Config {
+    pub fn quota(&self, tenant: &str) -> &TenantQuota {
+        self.tenants.get(tenant).unwrap_or(&self.default_quota)
+    }
 }
 
 impl Config {
@@ -82,6 +94,30 @@ impl Config {
             })
             .collect();
 
+        let default_quota = TenantQuota {
+            max_concurrent: env_u64("TENANT_MAX_CONCURRENT", 2)
+                .try_into()
+                .context("TENANT_MAX_CONCURRENT is too large")?,
+            tokens_per_window: env_u64("TENANT_TOKENS_PER_WINDOW", 10_000_000),
+            window_seconds: env_u64("TENANT_WINDOW_SECONDS", 86_400),
+            evidence_bytes: env_u64("TENANT_EVIDENCE_BYTES", 512 * 1024 * 1024),
+        };
+        let tenants = quota::load_tenants(
+            std::env::var("HACKINFRA_TENANTS")
+                .ok()
+                .map(PathBuf::from)
+                .as_deref(),
+        )?;
+        let callback_url = std::env::var("HACKINFRA_EVENT_WEBHOOK")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| url.trim().to_string());
+        if let Some(url) = &callback_url {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                bail!("HACKINFRA_EVENT_WEBHOOK must use http or https");
+            }
+        }
+
         Ok(Self {
             fc_bin,
             kernel,
@@ -93,6 +129,16 @@ impl Config {
             bind,
             max_concurrent,
             providers,
+            default_quota,
+            tenants,
+            callback_url,
         })
     }
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
 }

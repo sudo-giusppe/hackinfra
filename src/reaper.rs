@@ -1,5 +1,6 @@
 use crate::{
     api::AppState,
+    events,
     jail::{self, VmMeta},
     job::{now_ms, Job, JobJournal, JobState},
 };
@@ -38,11 +39,13 @@ pub async fn reconcile(state: &AppState) -> Result<Report> {
                 journal,
                 "orchestrator restarted; orphan microVM reaped".into(),
             );
+            let snapshot = job.clone();
             state
                 .jobs
                 .write()
                 .await
                 .insert(job.id.clone(), Arc::new(Mutex::new(job)));
+            events::publish(state, "investigation.recovered", &snapshot);
             report.restored += 1;
         }
         reap_dir(&dir);
@@ -86,7 +89,14 @@ async fn sweep(state: &AppState) {
             continue;
         }
         guard.cancel.store(true, Ordering::SeqCst);
-        let _ = guard.transition(JobState::Cancelled, "deadline exceeded".into());
+        if guard
+            .transition(JobState::Cancelled, "deadline exceeded".into())
+            .is_ok()
+        {
+            let snapshot = guard.clone();
+            drop(guard);
+            events::publish(state, "investigation.deadline", &snapshot);
+        }
     }
 
     let Ok(entries) = fs::read_dir(&state.cfg.work) else {

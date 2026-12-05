@@ -1,9 +1,11 @@
 mod api;
 mod config;
+mod events;
 mod evidence;
 mod inference;
 mod jail;
 mod job;
+mod quota;
 mod reaper;
 mod vm;
 mod worker;

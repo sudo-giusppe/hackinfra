@@ -63,12 +63,43 @@ pub struct Budget {
     pub deadline_seconds: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    pub mode: String,
+    #[serde(default)]
+    pub corpus_id: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateRequest {
     pub investigation_id: Option<String>,
     pub tenant_id: String,
     pub target: Target,
     pub budget: Budget,
+    #[serde(default)]
+    pub finding: Option<Finding>,
+    #[serde(default)]
+    pub callback_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DecisionRequest {
+    pub decision: String,
+    pub reviewer: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Decision {
+    pub decision: String,
+    pub reviewer: String,
+    pub comment: Option<String>,
+    pub at_ms: u64,
+    pub evidence_manifest_sha256: String,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -122,6 +153,10 @@ pub struct JobJournal {
     pub target: Target,
     pub budget: Budget,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub finding: Option<Finding>,
+    #[serde(default)]
+    pub callback_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -130,11 +165,14 @@ pub struct Job {
     pub tenant_id: String,
     pub target: Target,
     pub budget: Budget,
+    pub finding: Option<Finding>,
+    pub callback_url: Option<String>,
     pub state: JobState,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub events: Vec<Event>,
     pub result: Option<JobResult>,
+    pub decision: Option<Decision>,
     pub error: Option<String>,
     #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
@@ -148,6 +186,8 @@ impl Job {
             tenant_id: request.tenant_id.clone(),
             target: request.target.clone(),
             budget: request.budget.clone(),
+            finding: request.finding.clone(),
+            callback_url: request.callback_url.clone(),
             state: JobState::Requested,
             created_at_ms: now,
             updated_at_ms: now,
@@ -157,6 +197,7 @@ impl Job {
                 detail: "request accepted".into(),
             }],
             result: None,
+            decision: None,
             error: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -169,6 +210,8 @@ impl Job {
             target: self.target.clone(),
             budget: self.budget.clone(),
             created_at_ms: self.created_at_ms,
+            finding: self.finding.clone(),
+            callback_url: self.callback_url.clone(),
         }
     }
 
@@ -181,6 +224,8 @@ impl Job {
             tenant_id: journal.tenant_id,
             target: journal.target,
             budget: journal.budget,
+            finding: journal.finding,
+            callback_url: journal.callback_url,
             state: JobState::Failed,
             created_at_ms: journal.created_at_ms,
             updated_at_ms: now,
@@ -197,6 +242,7 @@ impl Job {
                 },
             ],
             result: None,
+            decision: None,
             error: Some(detail),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -217,6 +263,38 @@ impl Job {
         }
         if self.tenant_id.trim().is_empty() {
             bail!("tenant_id is required");
+        }
+        if self.tenant_id.len() > 64
+            || !self
+                .tenant_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || self.tenant_id == "."
+            || self.tenant_id == ".."
+        {
+            bail!("tenant_id may only contain letters, digits, '.', '-' and '_' (max 64)");
+        }
+        if let Some(finding) = &self.finding {
+            if finding.mode.trim().is_empty() || finding.mode.len() > 64 {
+                bail!("finding.mode must be 1..=64 characters");
+            }
+            if finding.corpus_id.as_deref().unwrap_or("").len() > 128 {
+                bail!("finding.corpus_id is too long");
+            }
+            if finding.hint.as_deref().unwrap_or("").len() > 2048 {
+                bail!("finding.hint is too long");
+            }
+        }
+        if let Some(url) = &self.callback_url {
+            if url.len() > 2048 {
+                bail!("callback_url is too long");
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                bail!("callback_url must use http or https");
+            }
+            if url.contains(char::is_whitespace) || url.contains(char::is_control) {
+                bail!("callback_url contains invalid characters");
+            }
         }
         if self.target.ports.is_empty() {
             bail!("target.ports must contain at least one port");
@@ -285,6 +363,8 @@ mod tests {
                 max_tokens: 1000,
                 deadline_seconds: 60,
             },
+            finding: None,
+            callback_url: None,
         }
     }
 

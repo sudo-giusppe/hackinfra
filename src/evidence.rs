@@ -50,6 +50,7 @@ pub struct Manifest {
     pub investigation_id: String,
     pub tenant_id: String,
     pub target: serde_json::Value,
+    pub finding: Option<serde_json::Value>,
     pub network_policy: NetworkPolicy,
     pub started_at_ms: u64,
     pub ended_at_ms: u64,

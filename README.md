@@ -18,7 +18,8 @@ el subsistema de microVMs aisladas.
       hashes.
 - [x] **M4**: jail sin privilegios (`pivot_root`, namespaces, dispositivos mínimos), límites de
       VM/proceso, reaper por TTL y reconciliación al arrancar.
-- [ ] M5: integración con la plataforma y cuotas multi-tenant.
+- [x] **M5**: contrato con la plataforma (eventos, reporte aprobable, decisión) y cuotas
+      multi-tenant (concurrencia, tokens por ventana, evidencia).
 
 ## Requisitos
 
@@ -36,6 +37,7 @@ make test-m1    # servidor + ciclo de vida completo
 make test-m2    # allowlist de red + proxy de inferencia
 make test-m3    # rootfs reproducible + agente + evidencia
 make test-m4    # jail + límites + reaper + reconciliación
+make test-m5    # eventos, reporte, aprobación y cuotas multi-tenant
 ```
 
 `make run` descarga Firecracker 1.18 y el kernel 6.1.188 en `.artifacts/`, compila un `init`
@@ -84,7 +86,7 @@ PASS M3 reproducible image + control agent + evidence
   rootfs_sha256: a69e15c49b48449b23e0f57b9afb4d5478827a3c16356774cf22ee3efbaec455
   task_reply: task-ok files=4 bytes=606
   artifacts: 4
-  manifest: /tmp/opencode/hackinfra-m3-evidence/m3-evidence-1/manifest.json
+  manifest: /tmp/opencode/hackinfra-m3-evidence/acme/m3-evidence-1/manifest.json
   manifest_sha256: 015cd7cd60ef0094a4cafd18015c9daad6a6a8e88c3d9d76b67f546fc38ce3c0
   control_log_sha256: a2f508210fb501bfe06144684e2f273b495d2d7d6f193ecef8797dff8e6e1464
   tokens_used: 24
@@ -100,6 +102,50 @@ PASS M4 jail + limits + reaper + reconciliation
   chaos: orchestrator killed mid-run, orphan reaped on restart
   deadline: TTL enforced by the reaper
 ```
+
+Salida esperada de M5:
+
+```
+PASS M5 platform contract + multi-tenant quotas
+  events: queued -> provisioning -> running -> collecting -> destroyed
+  report: confirmed, fix summary, 4 artifacts, manifest hash
+  approval: approved by alice, bound to manifest
+  quotas: concurrency, tokens per window, evidence bytes
+  isolation: evidence/<tenant>/<id>
+  generated ids: inv-<128 bits>
+```
+
+## Plataforma y cuotas
+
+Contrato de entrada: además de `target` y `budget`, se aceptan `finding` (`mode`, `corpus_id`,
+`hint`) y `callback_url`. Si no se envía `investigation_id`, el servidor genera
+`inv-<32 hex>` desde `/dev/urandom`.
+
+Eventos (`callback_url` por trabajo o `HACKINFRA_EVENT_WEBHOOK` global):
+
+- `investigation.queued`, `investigation.updated`, `investigation.cancelled`,
+  `investigation.deadline`, `investigation.decision`, `investigation.recovered`.
+- Payload: `{"event", "sent_at_ms", "job"}` con el estado, eventos, resultado y decisión.
+- Reintentos con espera corta; un webhook caído no bloquea ni falla el trabajo.
+
+Reporte aprobable (`GET /v1/investigations/{id}/report`): estado `completed`, `confirmed`,
+`impact`, resumen del fix, artefactos con URL y SHA-256, hash del manifiesto, tokens, target,
+finding y sandbox. La plataforma registra su decisión con
+`POST /v1/investigations/{id}/decision` (`approved` o `rejected`); la decisión se escribe en
+`decision.json`, queda ligada al hash del manifiesto y se publica como evento. Una segunda
+decisión devuelve `409`.
+
+Cuotas por tenant (`HACKINFRA_TENANTS`, JSON; valores por defecto por entorno):
+
+| Cuota | Variable por defecto | Comprobación |
+|---|---|---|
+| VMs concurrentes | `TENANT_MAX_CONCURRENT` | rechaza `429` si el tenant ya tiene el máximo activo |
+| Tokens por ventana | `TENANT_TOKENS_PER_WINDOW`, `TENANT_WINDOW_SECONDS` | reserva el `max_tokens` de trabajos activos y suma lo usado por los terminados en la ventana |
+| Evidencia | `TENANT_EVIDENCE_BYTES` | suma los bytes del prefijo del tenant más una reserva de 8 KiB |
+
+El scheduler valida la cuota antes de insertar el trabajo y antes de la capacidad global. La
+evidencia se guarda en `<HACKINFRA_EVIDENCE>/<tenant_id>/<investigation_id>/`, sin prefijos
+compartidos entre tenants.
 
 ## Jail y límites
 
@@ -171,7 +217,7 @@ El host adjunta un disco virtio ext4 efímero por investigación. Al terminar, e
 con `debugfs` (sin montar el disco en el host), calcula SHA-256 y escribe:
 
 ```
-<HACKINFRA_EVIDENCE>/<investigation_id>/
+<HACKINFRA_EVIDENCE>/<tenant_id>/<investigation_id>/
   manifest.json       # target, política de red, tokens, hashes, reporte
   manifest.sha256     # hash del manifiesto
   control.log         # comandos vsock y respuestas, generado en el host
@@ -219,6 +265,12 @@ Configuración por variables de entorno:
 | `HACKINFRA_EVIDENCE` | Directorio de evidencia (por defecto `.artifacts/evidence`) |
 | `HACKINFRA_CGROUP` | Raíz de cgroups v2 (por defecto `/sys/fs/cgroup`) |
 | `HACKINFRA_REAPER_MS` | Intervalo del reaper en ms (por defecto `15000`) |
+| `HACKINFRA_TENANTS` | JSON con cuotas por tenant |
+| `HACKINFRA_EVENT_WEBHOOK` | Callback global de eventos |
+| `TENANT_MAX_CONCURRENT` | VMs concurrentes por defecto (`2`) |
+| `TENANT_TOKENS_PER_WINDOW` | Tokens por ventana por defecto (`10000000`) |
+| `TENANT_WINDOW_SECONDS` | Duración de la ventana de tokens (`86400`) |
+| `TENANT_EVIDENCE_BYTES` | Evidencia máxima por tenant (`536870912`) |
 
 ## API
 
@@ -236,6 +288,8 @@ unshare -Urn --map-root-user env BIND=127.0.0.1:8080 \
 | `GET` | `/v1/investigations` | Lista investigaciones |
 | `GET` | `/v1/investigations/{id}` | Estado y eventos de una investigación |
 | `POST` | `/v1/investigations/{id}/cancel` | Solicita cancelación |
+| `GET` | `/v1/investigations/{id}/report` | Reporte aprobable para la plataforma |
+| `POST` | `/v1/investigations/{id}/decision` | Registra aprobación o rechazo |
 | `GET` | `/v1/investigations/{id}/evidence` | Manifiesto de evidencia (bytes exactos) |
 | `GET` | `/v1/investigations/{id}/evidence/{artifact}` | Artefacto con cabecera `x-evidence-sha256` |
 | `DELETE` | `/v1/investigations/{id}` | Destruye la investigación |
@@ -281,6 +335,10 @@ Idempotencia:
 - El aislamiento estructural usa network namespace, `nftables` y el jail con `pivot_root`; no hay
   usuario sin privilegios separado dentro del namespace (Firecracker corre como el usuario mapeado
   del host).
+- El registro append-only con cadena `prev_hash` no está implementado; manifiesto, artefactos y
+  decisión tienen hashes individuales.
+- `callback_url` se usa tal cual (solo `http`/`https`): la API debe exponerse únicamente a la
+  plataforma, no a clientes no confiables.
 
 ## Estructura
 
@@ -289,8 +347,10 @@ src/main.rs        CLI: serve | spike
 src/api.rs         rutas HTTP y estado compartido
 src/job.rs         máquina de estados y contrato de trabajos
 src/worker.rs      ejecución de una investigación
+src/events.rs      webhooks de estado, reporte y decisión
 src/evidence.rs    disco de evidencia, extracción y manifiesto de hashes
 src/inference.rs   proxy de inferencia, failover y presupuesto
+src/quota.rs       cuotas por tenant y contabilidad de uso
 src/jail.rs        jail sin privilegios, límites de proceso y cgroups
 src/reaper.rs      TTL, limpieza de huérfanos y reconciliación
 src/vm.rs          ciclo de vida Firecracker, TAP, veth, nftables y vsock
