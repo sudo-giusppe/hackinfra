@@ -1,2 +1,6 @@
 /target
 /.artifacts
+
+.DS_Store
+.idea
+.AGENTS/
