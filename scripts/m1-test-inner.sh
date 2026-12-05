@@ -41,7 +41,7 @@ for _ in $(seq 1 200); do
 done
 curl -sf "http://127.0.0.1:18081/v1/healthz" >/dev/null
 
-BODY='{"investigation_id":"m1-test-1","tenant_id":"acme","target":{"host":"172.16.0.1","ports":[9000],"criticality":"high","authorization_ref":"authz-1"},"budget":{"max_tokens":1000,"deadline_seconds":60}}'
+BODY='{"investigation_id":"m1-test-1","tenant_id":"acme","target":{"host":"10.200.255.1","ports":[9000],"criticality":"high","authorization_ref":"authz-1"},"budget":{"max_tokens":1000,"deadline_seconds":60}}'
 
 CODE=$(curl -s -o /tmp/m1-create.json -w '%{http_code}' \
     -H 'content-type: application/json' -d "$BODY" \
@@ -86,8 +86,8 @@ D2=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:18081/v1
 [[ "$D1" == "200" && "$D2" == "200" ]] || { echo "idempotent destroy failed: $D1/$D2"; exit 1; }
 
 # One slot: B runs, C is queued, C is cancelled without being provisioned.
-BODY_B='{"investigation_id":"m1-queued-b","tenant_id":"acme","target":{"host":"172.16.0.1","ports":[9000],"criticality":"low","authorization_ref":"authz-2"},"budget":{"max_tokens":1000,"deadline_seconds":60}}'
-BODY_C='{"investigation_id":"m1-queued-c","tenant_id":"acme","target":{"host":"172.16.0.1","ports":[9000],"criticality":"low","authorization_ref":"authz-3"},"budget":{"max_tokens":1000,"deadline_seconds":60}}'
+BODY_B='{"investigation_id":"m1-queued-b","tenant_id":"acme","target":{"host":"10.200.255.1","ports":[9000],"criticality":"low","authorization_ref":"authz-2"},"budget":{"max_tokens":1000,"deadline_seconds":60}}'
+BODY_C='{"investigation_id":"m1-queued-c","tenant_id":"acme","target":{"host":"10.200.255.1","ports":[9000],"criticality":"low","authorization_ref":"authz-3"},"budget":{"max_tokens":1000,"deadline_seconds":60}}'
 
 CODEB=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "$BODY_B" "http://127.0.0.1:18081/v1/investigations")
 CODEC=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "$BODY_C" "http://127.0.0.1:18081/v1/investigations")
@@ -118,8 +118,9 @@ done
     exit 1
 }
 
-if ip link show fc0 >/dev/null 2>&1; then
-    echo "TAP device leaked after job"
+if ip -br link | grep -qE '^(tap|veth|vpeer)[0-9]+'; then
+    echo "network device leaked after job:"
+    ip -br link
     exit 1
 fi
 

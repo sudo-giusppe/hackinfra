@@ -83,6 +83,13 @@ pub struct JobResult {
     pub reachable: bool,
     pub target_reply: String,
     pub egress_blocked: bool,
+    pub blocked_port: bool,
+    pub blocked_port_probed: u16,
+    pub metadata_blocked: bool,
+    pub tokens_used: u64,
+    pub inference_calls: u32,
+    pub budget_exhausted: bool,
+    pub inference_provider: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,6 +157,9 @@ impl Job {
         }
         if self.target.host.is_unspecified() || self.target.host.is_multicast() {
             bail!("target.host must be a concrete unicast address");
+        }
+        if !self.target.host.is_ipv4() {
+            bail!("target.host must be IPv4 in v1");
         }
         if self.budget.max_tokens == 0 {
             bail!("budget.max_tokens must be greater than zero");

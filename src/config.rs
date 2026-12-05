@@ -1,3 +1,4 @@
+use crate::inference::Provider;
 use anyhow::{bail, Context, Result};
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -7,11 +8,9 @@ pub struct Config {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub work: PathBuf,
-    pub tap: String,
-    pub host_ip: String,
-    pub guest_ip: String,
     pub bind: SocketAddr,
     pub max_concurrent: usize,
+    pub providers: Vec<Provider>,
 }
 
 impl Config {
@@ -53,20 +52,29 @@ impl Config {
             }
         }
 
+        let api_key = std::env::var("INFERENCE_API_KEY").ok();
+        let model = std::env::var("INFERENCE_MODEL").unwrap_or_else(|_| "mock".into());
+        let providers = std::env::var("INFERENCE_PROVIDERS")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|url| !url.trim().is_empty())
+            .enumerate()
+            .map(|(index, url)| Provider {
+                name: format!("provider-{}", index + 1),
+                url: url.trim().to_string(),
+                api_key: api_key.clone(),
+                model: model.clone(),
+            })
+            .collect();
+
         Ok(Self {
             fc_bin,
             kernel,
             rootfs,
             work,
-            tap: std::env::var("FC_TAP").unwrap_or_else(|_| "fc0".into()),
-            host_ip: std::env::var("FC_HOST_IP").unwrap_or_else(|_| "172.16.0.1".into()),
-            guest_ip: std::env::var("FC_GUEST_IP").unwrap_or_else(|_| "172.16.0.2".into()),
             bind,
             max_concurrent,
+            providers,
         })
-    }
-
-    pub fn host_prefix(&self) -> String {
-        format!("{}/30", self.host_ip)
     }
 }

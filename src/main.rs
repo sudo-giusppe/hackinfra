@@ -1,11 +1,14 @@
 mod api;
 mod config;
+mod inference;
 mod job;
 mod vm;
 mod worker;
 
 use anyhow::{bail, Context, Result};
 use config::Config;
+use job::Target;
+use std::process::Command;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -32,6 +35,7 @@ async fn main() {
 
 async fn serve() -> Result<()> {
     let cfg = Config::load()?;
+    ensure_outer_target()?;
     let bind = cfg.bind;
     let state = api::AppState::new(cfg);
     let app = api::router(state);
@@ -46,6 +50,7 @@ async fn serve() -> Result<()> {
 
 async fn spike() -> Result<()> {
     let cfg = Config::load()?;
+    ensure_outer_target()?;
 
     let listener = TcpListener::bind(("0.0.0.0", 8080)).await?;
     tokio::spawn(async move {
@@ -61,14 +66,21 @@ async fn spike() -> Result<()> {
         }
     });
 
-    let mut vm = vm::Vm::boot(&cfg, "spike").await?;
+    let target = Target {
+        host: vm::OUTER_TARGET_IP.parse()?,
+        ports: vec![8080],
+        criticality: "low".into(),
+        authorization_ref: "spike".into(),
+    };
+
+    let mut vm = vm::Vm::boot(&cfg, "spike", &target).await?;
     let boot = vm.wait_ready(Duration::from_secs(15)).await?;
 
-    let allowed = vm.egress(&cfg.host_ip, 8080).await?;
+    let allowed = vm.egress(vm::OUTER_TARGET_IP, 8080).await?;
     if allowed != "open" {
         bail!(
             "guest could not reach authorized target {}:8080: {allowed}",
-            cfg.host_ip
+            vm::OUTER_TARGET_IP
         );
     }
 
@@ -89,7 +101,23 @@ async fn spike() -> Result<()> {
     println!("PASS microvm spike");
     println!("  boot: {:.3}s", boot.as_secs_f64());
     println!("  vsock ping: pong");
-    println!("  target {}:8080: {allowed}", cfg.host_ip);
+    println!("  target {}:8080: {allowed}", vm::OUTER_TARGET_IP);
     println!("  internet 1.1.1.1:443: {blocked}");
+    Ok(())
+}
+
+fn ensure_outer_target() -> Result<()> {
+    let _ = Command::new("ip")
+        .args(["link", "set", "lo", "up"])
+        .output();
+    let _ = Command::new("ip")
+        .args([
+            "addr",
+            "add",
+            &format!("{}/32", vm::OUTER_TARGET_IP),
+            "dev",
+            "lo",
+        ])
+        .output();
     Ok(())
 }

@@ -14,11 +14,13 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #define VSOCK_PORT 1234
-#define LINE_MAX_LEN 512
+#define INFERENCE_PORT 5000
+#define LINE_MAX_LEN 2048
 
 static void say(const char *msg) {
     write(STDOUT_FILENO, msg, strlen(msg));
@@ -144,6 +146,42 @@ static ssize_t read_line(int fd, char *buf, size_t cap) {
     return (ssize_t)used;
 }
 
+static void vsock_infer(const char *prompt, char *out, size_t out_len) {
+    int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) {
+        snprintf(out, out_len, "error:socket:%s", strerror(errno));
+        return;
+    }
+
+    struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_vm addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.svm_family = AF_VSOCK;
+    addr.svm_cid = VMADDR_CID_HOST;
+    addr.svm_port = INFERENCE_PORT;
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        snprintf(out, out_len, "error:connect:%s", strerror(errno));
+        close(fd);
+        return;
+    }
+
+    size_t len = strlen(prompt);
+    if (write(fd, prompt, len) != (ssize_t)len || write(fd, "\n", 1) != 1) {
+        snprintf(out, out_len, "error:write:%s", strerror(errno));
+        close(fd);
+        return;
+    }
+
+    if (read_line(fd, out, out_len) <= 0) {
+        snprintf(out, out_len, "error:read");
+    }
+    close(fd);
+}
+
 static void handle_command(int fd, const char *line) {
     char out[LINE_MAX_LEN];
 
@@ -157,6 +195,8 @@ static void handle_command(int fd, const char *line) {
         } else {
             snprintf(out, sizeof(out), "error:usage");
         }
+    } else if (strncmp(line, "infer ", 6) == 0) {
+        vsock_infer(line + 6, out, sizeof(out));
     } else if (strcmp(line, "poweroff") == 0) {
         snprintf(out, sizeof(out), "bye");
         write(fd, out, strlen(out));

@@ -1,10 +1,18 @@
-use crate::config::Config;
+use crate::{
+    config::Config,
+    inference::{self, ProxyConfig, TokenMeter},
+    job::Target,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -14,18 +22,28 @@ use tokio::{
 };
 
 const VSOCK_PORT: u32 = 1234;
+const SUBNET_SLOTS: u32 = 250;
+
+/// Stable address owned by the host side (outer namespace) that tests and
+/// deployments can use as the authorized target.
+pub const OUTER_TARGET_IP: &str = "10.200.255.1";
+
+static VM_SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub struct Vm {
     run_dir: PathBuf,
     api_sock: PathBuf,
     vsock_uds: PathBuf,
-    tap: String,
+    idx: u32,
+    holder: Option<Child>,
     child: Option<Child>,
     started: Option<Instant>,
+    proxy: Option<inference::ProxyHandle>,
 }
 
 impl Vm {
-    pub async fn boot(cfg: &Config, id: &str) -> Result<Self> {
+    pub async fn boot(cfg: &Config, id: &str, target: &Target) -> Result<Self> {
+        let idx = (VM_SEQ.fetch_add(1, Ordering::Relaxed) % SUBNET_SLOTS) + 1;
         let run_dir = cfg.work.join(id);
         let _ = fs::remove_dir_all(&run_dir);
         fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
@@ -33,13 +51,15 @@ impl Vm {
         let mut vm = Self {
             api_sock: run_dir.join("api.sock"),
             vsock_uds: run_dir.join("vsock.sock"),
-            tap: cfg.tap.clone(),
+            idx,
+            holder: None,
             child: None,
             started: None,
+            proxy: None,
             run_dir,
         };
 
-        vm.setup_tap(cfg)?;
+        vm.setup_netns(cfg, target).await?;
         vm.start_process(cfg)?;
         wait_api(&vm.api_sock).await?;
         vm.configure(cfg).await?;
@@ -54,19 +74,152 @@ impl Vm {
         Ok(vm)
     }
 
-    fn setup_tap(&self, cfg: &Config) -> Result<()> {
-        tap_delete(&self.tap);
-        ip(&["tuntap", "add", "dev", self.tap.as_str(), "mode", "tap"])?;
-        let prefix = cfg.host_prefix();
-        ip(&["addr", "add", &prefix, "dev", self.tap.as_str()])?;
-        ip(&["link", "set", self.tap.as_str(), "up"])?;
+    fn tap(&self) -> String {
+        format!("tap{}", self.idx)
+    }
+
+    fn veth(&self) -> String {
+        format!("veth{}", self.idx)
+    }
+
+    fn vpeer(&self) -> String {
+        format!("vpeer{}", self.idx)
+    }
+
+    fn guest_ip(&self) -> String {
+        format!("172.16.{}.2", self.idx)
+    }
+
+    fn guest_gateway(&self) -> String {
+        format!("172.16.{}.1", self.idx)
+    }
+
+    fn veth_ip(&self) -> String {
+        format!("10.200.{}.2", self.idx)
+    }
+
+    fn vpeer_ip(&self) -> String {
+        format!("10.200.{}.1", self.idx)
+    }
+
+    async fn setup_netns(&mut self, _cfg: &Config, target: &Target) -> Result<()> {
+        let holder = Command::new("unshare")
+            .args(["-n", "--", "sleep", "3600"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn network namespace holder")?;
+        let pid = holder.id();
+        self.holder = Some(holder);
+        self.wait_holder(pid).await?;
+
+        let tap = self.tap();
+        let veth = self.veth();
+        let vpeer = self.vpeer();
+
+        nsenter(pid, &["ip", "link", "set", "lo", "up"])?;
+        nsenter(pid, &["ip", "tuntap", "add", "dev", &tap, "mode", "tap"])?;
+        nsenter(
+            pid,
+            &[
+                "ip",
+                "addr",
+                "add",
+                &format!("{}/30", self.guest_gateway()),
+                "dev",
+                &tap,
+            ],
+        )?;
+        nsenter(pid, &["ip", "link", "set", &tap, "up"])?;
+
+        let _ = Command::new("ip").args(["link", "del", &vpeer]).output();
+        let _ = Command::new("ip").args(["link", "del", &veth]).output();
+        ip(&["link", "add", &vpeer, "type", "veth", "peer", "name", &veth])?;
+        ip(&["link", "set", &veth, "netns", &pid.to_string()])?;
+        nsenter(
+            pid,
+            &[
+                "ip",
+                "addr",
+                "add",
+                &format!("{}/30", self.veth_ip()),
+                "dev",
+                &veth,
+            ],
+        )?;
+        nsenter(pid, &["ip", "link", "set", &veth, "up"])?;
+
+        ip(&[
+            "addr",
+            "add",
+            &format!("{}/30", self.vpeer_ip()),
+            "dev",
+            &vpeer,
+        ])?;
+        ip(&["link", "set", &vpeer, "up"])?;
+        ip(&[
+            "route",
+            "add",
+            &format!("172.16.{}.0/30", self.idx),
+            "via",
+            &self.veth_ip(),
+            "dev",
+            &vpeer,
+        ])?;
+
+        nsenter(
+            pid,
+            &[
+                "ip",
+                "route",
+                "add",
+                "default",
+                "via",
+                &self.vpeer_ip(),
+                "dev",
+                &veth,
+            ],
+        )?;
+        nsenter_sh(
+            pid,
+            "echo 1 > /proc/sys/net/ipv4/ip_forward; \
+             echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter; \
+             echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter",
+        )?;
+
+        apply_allowlist(pid, &tap, target)?;
         Ok(())
     }
 
+    async fn wait_holder(&mut self, pid: u32) -> Result<()> {
+        let ns_path = format!("/proc/{pid}/ns/net");
+        for _ in 0..200 {
+            if Path::new(&ns_path).exists()
+                && self
+                    .holder
+                    .as_mut()
+                    .map(|child| child.try_wait().ok().flatten().is_none())
+                    .unwrap_or(false)
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        bail!("network namespace holder {pid} did not start")
+    }
+
     fn start_process(&mut self, cfg: &Config) -> Result<()> {
+        let pid = self
+            .holder
+            .as_ref()
+            .context("network namespace holder missing")?
+            .id()
+            .to_string();
         let log = fs::File::create(self.run_dir.join("firecracker.log"))?;
         let err = log.try_clone()?;
-        let child = Command::new(&cfg.fc_bin)
+        let child = Command::new("nsenter")
+            .args(["-t", &pid, "-n", "-F", "--"])
+            .arg(&cfg.fc_bin)
             .arg("--api-sock")
             .arg(&self.api_sock)
             .arg("--id")
@@ -74,7 +227,7 @@ impl Vm {
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err))
             .spawn()
-            .with_context(|| format!("starting {}", cfg.fc_bin.display()))?;
+            .with_context(|| format!("starting {} in VM namespace", cfg.fc_bin.display()))?;
         self.child = Some(child);
         Ok(())
     }
@@ -82,7 +235,8 @@ impl Vm {
     async fn configure(&self, cfg: &Config) -> Result<()> {
         let boot_args = format!(
             "console=ttyS0 reboot=k panic=1 pci=off nomodules root=/dev/vda ro rootfstype=ext4 rootflags=noload init=/init ip={}::{}:255.255.255.252::eth0:off",
-            cfg.guest_ip, cfg.host_ip
+            self.guest_ip(),
+            self.guest_gateway()
         );
 
         api_call(
@@ -138,7 +292,7 @@ impl Vm {
             "/network-interfaces/eth0",
             Some(json!({
                 "iface_id": "eth0",
-                "host_dev_name": self.tap,
+                "host_dev_name": self.tap(),
                 "guest_mac": "AA:FC:00:00:00:01",
             })),
         )
@@ -174,16 +328,36 @@ impl Vm {
         vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("egress {ip} {port}")).await
     }
 
+    pub async fn infer(&self, prompt: &str) -> Result<String> {
+        vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("infer {prompt}")).await
+    }
+
+    pub fn start_inference_proxy(&mut self, cfg: ProxyConfig) -> Result<Arc<TokenMeter>> {
+        let handle = inference::spawn(&self.vsock_uds, cfg)?;
+        let meter = handle.meter();
+        self.proxy = Some(handle);
+        Ok(meter)
+    }
+
     pub fn shutdown(&mut self) {
         self.cleanup();
     }
 
     fn cleanup(&mut self) {
+        if let Some(proxy) = self.proxy.take() {
+            proxy.abort();
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        tap_delete(&self.tap);
+        if let Some(mut holder) = self.holder.take() {
+            let _ = holder.kill();
+            let _ = holder.wait();
+        }
+        let _ = Command::new("ip")
+            .args(["link", "del", &self.vpeer()])
+            .output();
         if std::env::var_os("FC_KEEP").is_none() {
             let _ = fs::remove_dir_all(&self.run_dir);
         } else {
@@ -196,6 +370,79 @@ impl Drop for Vm {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+fn nsenter(pid: u32, args: &[&str]) -> Result<()> {
+    let out = Command::new("nsenter")
+        .args(["-t", &pid.to_string(), "-n", "--"])
+        .args(args)
+        .output()
+        .context("running nsenter")?;
+    if !out.status.success() {
+        bail!(
+            "nsenter -t {pid} {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn nsenter_sh(pid: u32, script: &str) -> Result<()> {
+    nsenter(pid, &["sh", "-c", script])
+}
+
+fn nsenter_stdin(pid: u32, args: &[&str], input: &str) -> Result<()> {
+    use std::io::Write;
+
+    let mut child = Command::new("nsenter")
+        .args(["-t", &pid.to_string(), "-n", "--"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn nsenter with stdin")?;
+    child
+        .stdin
+        .as_mut()
+        .context("nsenter stdin")?
+        .write_all(input.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "nsenter -t {pid} {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn apply_allowlist(pid: u32, tap: &str, target: &Target) -> Result<()> {
+    let ports = target
+        .ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rules = format!(
+        r#"table inet hinv {{
+  chain forward {{
+    type filter hook forward priority 0; policy drop;
+    ct state established,related accept
+    iifname "{tap}" ip daddr {host} tcp dport {{ {ports} }} accept
+  }}
+  chain input {{
+    type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+  }}
+}}
+"#,
+        host = target.host,
+    );
+    nsenter_stdin(pid, &["nft", "-f", "-"], &rules)
 }
 
 fn ip(args: &[&str]) -> Result<()> {
@@ -211,10 +458,6 @@ fn ip(args: &[&str]) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn tap_delete(name: &str) {
-    let _ = Command::new("ip").args(["link", "del", name]).output();
 }
 
 async fn wait_api(api_sock: &Path) -> Result<()> {
@@ -311,7 +554,7 @@ async fn vsock_cmd(uds: &Path, port: u32, cmd: &str) -> Result<String> {
     reader.get_mut().flush().await?;
 
     line.clear();
-    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+    let n = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
         .await
         .context("vsock command timeout")??;
     if n == 0 {
