@@ -79,6 +79,20 @@ pub struct Event {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct Sandbox {
+    pub id: String,
+    pub jail_root: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub vcpus: u32,
+    pub mem_mib: u64,
+    pub nofile: u64,
+    pub fsize_bytes: u64,
+    pub core_bytes: u64,
+    pub cgroup: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct JobResult {
     pub boot_ms: u64,
     pub reachable: bool,
@@ -97,6 +111,17 @@ pub struct JobResult {
     pub evidence_manifest_sha256: Option<String>,
     pub evidence_image_sha256: Option<String>,
     pub evidence_artifacts: Vec<Artifact>,
+    pub sandbox: Sandbox,
+}
+
+/// Minimal record persisted to disk so a restart can report interrupted jobs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobJournal {
+    pub id: String,
+    pub tenant_id: String,
+    pub target: Target,
+    pub budget: Budget,
+    pub created_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -133,6 +158,46 @@ impl Job {
             }],
             result: None,
             error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn journal(&self) -> JobJournal {
+        JobJournal {
+            id: self.id.clone(),
+            tenant_id: self.tenant_id.clone(),
+            target: self.target.clone(),
+            budget: self.budget.clone(),
+            created_at_ms: self.created_at_ms,
+        }
+    }
+
+    /// Rebuild a job left behind by an orchestrator crash. Resources are
+    /// reaped separately; the job itself is terminal and auditable.
+    pub fn interrupted(journal: JobJournal, detail: String) -> Self {
+        let now = now_ms();
+        Self {
+            id: journal.id,
+            tenant_id: journal.tenant_id,
+            target: journal.target,
+            budget: journal.budget,
+            state: JobState::Failed,
+            created_at_ms: journal.created_at_ms,
+            updated_at_ms: now,
+            events: vec![
+                Event {
+                    at_ms: journal.created_at_ms,
+                    state: JobState::Requested,
+                    detail: "request accepted".into(),
+                },
+                Event {
+                    at_ms: now,
+                    state: JobState::Failed,
+                    detail: detail.clone(),
+                },
+            ],
+            result: None,
+            error: Some(detail),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }

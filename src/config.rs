@@ -1,6 +1,6 @@
 use crate::inference::Provider;
 use anyhow::{bail, Context, Result};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 #[derive(Clone)]
 pub struct Config {
@@ -9,6 +9,8 @@ pub struct Config {
     pub rootfs: PathBuf,
     pub work: PathBuf,
     pub evidence: PathBuf,
+    pub cgroup_root: PathBuf,
+    pub reaper_interval: Duration,
     pub bind: SocketAddr,
     pub max_concurrent: usize,
     pub providers: Vec<Provider>,
@@ -34,6 +36,15 @@ impl Config {
         let evidence = std::env::var("HACKINFRA_EVIDENCE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| art.join("evidence"));
+        let cgroup_root = std::env::var("HACKINFRA_CGROUP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup"));
+        let reaper_interval = Duration::from_millis(
+            std::env::var("HACKINFRA_REAPER_MS")
+                .unwrap_or_else(|_| "15000".into())
+                .parse()
+                .context("HACKINFRA_REAPER_MS must be a number")?,
+        );
         let bind = std::env::var("BIND")
             .unwrap_or_else(|_| "127.0.0.1:8080".into())
             .parse()
@@ -77,6 +88,8 @@ impl Config {
             rootfs,
             work,
             evidence,
+            cgroup_root,
+            reaper_interval,
             bind,
             max_concurrent,
             providers,

@@ -1,3 +1,4 @@
+use crate::job::Sandbox;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -60,6 +61,7 @@ pub struct Manifest {
     pub tokens: TokenSummary,
     pub artifacts: Vec<Artifact>,
     pub report: Option<serde_json::Value>,
+    pub sandbox: Sandbox,
 }
 
 pub fn create_image(path: &Path) -> Result<()> {

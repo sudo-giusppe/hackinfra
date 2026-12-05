@@ -51,7 +51,7 @@ pub fn spawn(state: AppState, job: Arc<Mutex<Job>>) {
 }
 
 async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<JobResult> {
-    let (id, tenant_id, target, budget, cancel) = {
+    let (id, tenant_id, target, budget, cancel, journal) = {
         let guard = job.lock().await;
         (
             guard.id.clone(),
@@ -59,6 +59,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
             guard.target.clone(),
             guard.budget.max_tokens,
             guard.cancel.clone(),
+            guard.journal(),
         )
     };
 
@@ -67,6 +68,15 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
     }
 
     let started_at_ms = now_ms();
+    let work_dir = state.cfg.work.join(&id);
+    fs::create_dir_all(&work_dir)
+        .with_context(|| format!("create work dir {}", work_dir.display()))?;
+    fs::write(
+        work_dir.join("job.json"),
+        serde_json::to_vec_pretty(&journal)?,
+    )
+    .with_context(|| format!("write journal in {}", work_dir.display()))?;
+
     let evidence_dir = state.cfg.evidence.join(&id);
     let _ = fs::remove_dir_all(&evidence_dir);
     fs::create_dir_all(&evidence_dir)
@@ -179,6 +189,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
     }
 
     transition(job, JobState::Collecting, "collecting evidence").await?;
+    let sandbox = vm.sandbox();
     vm.shutdown();
 
     let evidence_image_sha256 = evidence::sha256_file(&image)?;
@@ -220,6 +231,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         },
         artifacts: artifacts.clone(),
         report: report.clone(),
+        sandbox: sandbox.clone(),
     };
     let (manifest_path, manifest_sha256) = evidence::write_manifest(&evidence_dir, &manifest)?;
     let _ = fs::remove_file(&image);
@@ -242,6 +254,7 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         evidence_manifest_sha256: Some(manifest_sha256),
         evidence_image_sha256: Some(evidence_image_sha256),
         evidence_artifacts: artifacts,
+        sandbox,
     })
 }
 

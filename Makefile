@@ -1,4 +1,4 @@
-.PHONY: artifacts rootfs build run test-m1 test-m2 test-m3 clean
+.PHONY: artifacts rootfs build run test-m1 test-m2 test-m3 test-m4 clean
 
 artifacts:
 	./scripts/fetch-artifacts.sh
@@ -20,6 +20,9 @@ test-m2: artifacts rootfs
 
 test-m3: artifacts rootfs
 	./scripts/m3-test.sh
+
+test-m4: artifacts rootfs
+	./scripts/m4-test.sh
 
 clean:
 	rm -rf target .artifacts

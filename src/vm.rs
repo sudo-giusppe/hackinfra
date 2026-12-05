@@ -1,12 +1,14 @@
 use crate::{
     config::Config,
     inference::{self, ProxyConfig, TokenMeter},
-    job::Target,
+    jail::{self, Jail, JailSpec, VmMeta},
+    job::{Sandbox, Target},
 };
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::{
     fs,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -31,9 +33,12 @@ pub const OUTER_TARGET_IP: &str = "10.200.255.1";
 static VM_SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub struct Vm {
+    id: String,
     run_dir: PathBuf,
     api_sock: PathBuf,
     vsock_uds: PathBuf,
+    jail: Jail,
+    sandbox: Sandbox,
     idx: u32,
     holder: Option<Child>,
     child: Option<Child>,
@@ -50,24 +55,38 @@ impl Vm {
     ) -> Result<Self> {
         let idx = (VM_SEQ.fetch_add(1, Ordering::Relaxed) % SUBNET_SLOTS) + 1;
         let run_dir = cfg.work.join(id);
-        let _ = fs::remove_dir_all(&run_dir);
         fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
 
+        let jail = Jail::prepare(JailSpec {
+            id,
+            work: &run_dir,
+            fc_bin: &cfg.fc_bin,
+            kernel: &cfg.kernel,
+            rootfs: &cfg.rootfs,
+            evidence,
+        })?;
+        let api_sock = jail.host_api();
+        let vsock_uds = jail.host_vsock();
+        let sandbox = jail.sandbox();
+
         let mut vm = Self {
-            api_sock: run_dir.join("api.sock"),
-            vsock_uds: run_dir.join("vsock.sock"),
+            id: id.to_string(),
+            run_dir,
+            api_sock,
+            vsock_uds,
+            jail,
+            sandbox,
             idx,
             holder: None,
             child: None,
             started: None,
             proxy: None,
-            run_dir,
         };
 
         vm.setup_netns(cfg, target).await?;
         vm.start_process(cfg)?;
         wait_api(&vm.api_sock).await?;
-        vm.configure(cfg, evidence).await?;
+        vm.configure(evidence).await?;
         api_call(
             &vm.api_sock,
             "PUT",
@@ -214,30 +233,58 @@ impl Vm {
     }
 
     fn start_process(&mut self, cfg: &Config) -> Result<()> {
-        let pid = self
+        let holder = self
             .holder
             .as_ref()
             .context("network namespace holder missing")?
-            .id()
-            .to_string();
+            .id();
+        let holder_ticks = jail::start_ticks(holder).context("read holder start time")?;
+        let netns =
+            fs::File::open(format!("/proc/{holder}/ns/net")).context("open network namespace")?;
+
         let log = fs::File::create(self.run_dir.join("firecracker.log"))?;
         let err = log.try_clone()?;
-        let child = Command::new("nsenter")
-            .args(["-t", &pid, "-n", "-F", "--"])
-            .arg(&cfg.fc_bin)
-            .arg("--api-sock")
-            .arg(&self.api_sock)
-            .arg("--id")
-            .arg("vm")
+        let mut cmd = Command::new("/firecracker");
+        cmd.args(["--api-sock", "/run/api.sock", "--id", "vm"])
+            .env_clear()
             .stdout(Stdio::from(log))
-            .stderr(Stdio::from(err))
+            .stderr(Stdio::from(err));
+        self.jail.apply(&mut cmd, netns.as_raw_fd());
+
+        let child = cmd
             .spawn()
-            .with_context(|| format!("starting {} in VM namespace", cfg.fc_bin.display()))?;
+            .with_context(|| format!("start jailed {}", cfg.fc_bin.display()))?;
+        drop(netns);
+
+        let pid = child.id();
+        let ticks = jail::start_ticks(pid).context("read firecracker start time")?;
+        let cgroup = jail::apply_cgroup(&cfg.cgroup_root, &self.id, pid);
+        self.jail.set_cgroup(cgroup.clone());
+        self.sandbox.cgroup = cgroup.clone();
+
+        jail::write_meta(
+            &self.run_dir,
+            &VmMeta {
+                id: self.id.clone(),
+                pid,
+                start_ticks: ticks,
+                holder_pid: holder,
+                holder_start_ticks: holder_ticks,
+                idx: self.idx,
+                started_at_ms: crate::job::now_ms(),
+                cgroup: cgroup.strip_prefix("enforced:").map(str::to_string),
+            },
+        )?;
+
         self.child = Some(child);
         Ok(())
     }
 
-    async fn configure(&self, cfg: &Config, evidence: Option<&Path>) -> Result<()> {
+    pub fn sandbox(&self) -> Sandbox {
+        self.sandbox.clone()
+    }
+
+    async fn configure(&self, evidence: Option<&Path>) -> Result<()> {
         let boot_args = format!(
             "console=ttyS0 reboot=k panic=1 pci=off nomodules root=/dev/vda ro rootfstype=ext4 rootflags=noload init=/init ip={}::{}:255.255.255.252::eth0:off",
             self.guest_ip(),
@@ -249,7 +296,7 @@ impl Vm {
             "PUT",
             "/boot-source",
             Some(json!({
-                "kernel_image_path": cfg.kernel,
+                "kernel_image_path": "/kernel",
                 "boot_args": boot_args,
             })),
         )
@@ -261,21 +308,21 @@ impl Vm {
             "/drives/rootfs",
             Some(json!({
                 "drive_id": "rootfs",
-                "path_on_host": cfg.rootfs,
+                "path_on_host": "/rootfs.ext4",
                 "is_root_device": true,
                 "is_read_only": true,
             })),
         )
         .await?;
 
-        if let Some(evidence) = evidence {
+        if evidence.is_some() {
             api_call(
                 &self.api_sock,
                 "PUT",
                 "/drives/evidence",
                 Some(json!({
                     "drive_id": "evidence",
-                    "path_on_host": evidence,
+                    "path_on_host": "/evidence.img",
                     "is_root_device": false,
                     "is_read_only": false,
                 })),
@@ -301,7 +348,7 @@ impl Vm {
             "/vsock",
             Some(json!({
                 "guest_cid": 3,
-                "uds_path": self.vsock_uds,
+                "uds_path": "/run/vsock.sock",
             })),
         )
         .await?;
@@ -382,6 +429,9 @@ impl Vm {
         let _ = Command::new("ip")
             .args(["link", "del", &self.vpeer()])
             .output();
+        if let Some(path) = self.sandbox.cgroup.strip_prefix("enforced:") {
+            jail::cleanup_cgroup(path);
+        }
         if std::env::var_os("FC_KEEP").is_none() {
             let _ = fs::remove_dir_all(&self.run_dir);
         } else {

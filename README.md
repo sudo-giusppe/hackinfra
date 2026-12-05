@@ -16,13 +16,15 @@ el subsistema de microVMs aisladas.
       con contabilidad y presupuesto de tokens.
 - [x] **M3**: rootfs reproducible, agente de control y colector de evidencia con manifiesto de
       hashes.
-- [ ] M4: `jailer`, límites, reaper y reconciliación.
+- [x] **M4**: jail sin privilegios (`pivot_root`, namespaces, dispositivos mínimos), límites de
+      VM/proceso, reaper por TTL y reconciliación al arrancar.
 - [ ] M5: integración con la plataforma y cuotas multi-tenant.
 
 ## Requisitos
 
 - Linux x86_64 con `/dev/kvm` accesible.
-- Namespaces de usuario sin privilegios habilitados (`unshare -Urn`).
+- Namespaces de usuario sin privilegios habilitados (`unshare -Urn`; el jail crea su propio
+  mount namespace).
 - Rust, `iproute2`, `e2fsprogs`, `curl`, `jq` y Python 3.
 - Para la imagen de invitado: `gcc` estático en el host, o Docker con `USE_DOCKER=1`.
 
@@ -33,11 +35,13 @@ make run        # spike M0 aislado
 make test-m1    # servidor + ciclo de vida completo
 make test-m2    # allowlist de red + proxy de inferencia
 make test-m3    # rootfs reproducible + agente + evidencia
+make test-m4    # jail + límites + reaper + reconciliación
 ```
 
 `make run` descarga Firecracker 1.18 y el kernel 6.1.188 en `.artifacts/`, compila un `init`
 estático, arma el rootfs ext4 y ejecuta el spike dentro de `unshare -Urn` para obtener
-`CAP_NET_ADMIN` sin root.
+`CAP_NET_ADMIN` sin root. El jail crea además su propio mount namespace antes de ejecutar
+Firecracker.
 
 Salida esperada de M0:
 
@@ -85,6 +89,64 @@ PASS M3 reproducible image + control agent + evidence
   control_log_sha256: a2f508210fb501bfe06144684e2f273b495d2d7d6f193ecef8797dff8e6e1464
   tokens_used: 24
 ```
+
+Salida esperada de M4:
+
+```
+PASS M4 jail + limits + reaper + reconciliation
+  jail: pivot_root, private mount/net namespaces, bind-mounted devices
+  limits: vcpus=1 mem=128MiB nofile=1024 fsize=64MiB core=0
+  cgroup: unavailable:create cgroup /sys/fs/cgroup/hackinfra/jail-live-1
+  chaos: orchestrator killed mid-run, orphan reaped on restart
+  deadline: TTL enforced by the reaper
+```
+
+## Jail y límites
+
+Firecracker se ejecuta con `pivot_root` dentro de un mount namespace propio. El jail solo
+contiene:
+
+- el binario de Firecracker (copiado, no compartido),
+- kernel y rootfs en solo lectura,
+- el disco de evidencia en lectura/escritura,
+- el directorio de sockets (`/run`),
+- `/dev/kvm`, `/dev/net/tun`, `/dev/{null,urandom,random}` enlazados desde el host.
+
+No hay `/etc`, `/home`, `/proc` ni otros montajes del host. `no_new_privs` queda activo y
+Firecracker aplica su propio filtro seccomp.
+
+El `jailer` oficial de Firecracker no se usa en modo sin privilegios: crea los dispositivos con
+`mknod`, y el kernel exige `CAP_MKNOD` en el user namespace inicial. Este jail usa bind mounts de
+los dispositivos existentes y obtiene las mismas garantías alcanzables sin root.
+
+Límites aplicados:
+
+| Recurso | Valor |
+|---|---|
+| vCPU | 1 |
+| Memoria | 128 MiB |
+| `RLIMIT_NOFILE` | 1024 |
+| `RLIMIT_FSIZE` | 64 MiB |
+| `RLIMIT_CORE` | 0 |
+| Deadline | `budget.deadline_seconds` |
+
+Los cgroups v2 son best-effort: si el host delega la jerarquía, se aplican `memory.max`,
+`pids.max` y `cpu.max`; si no, el estado queda como `unavailable:<motivo>` en el resultado y en el
+manifiesto. No es un fallo del trabajo.
+
+## Reaper y reconciliación
+
+Cada VM escribe `vm.json` con PID, tiempo de arranque (para evitar reutilización de PID), holder
+del network namespace e índice de red. El reaper periódico:
+
+- cancela trabajos que superan su deadline,
+- mata VMs cuyo directorio ya no pertenece a un trabajo activo,
+- borra `vpeer`, cgroup y directorio de trabajo.
+
+Al arrancar, el servidor recorre `HACKINFRA_WORK`: cualquier directorio restante es de una
+ejecución anterior. Mata los procesos si coinciden PID y tiempo de arranque, limpia la red y
+restaura el trabajo como `FAILED` usando `job.json` (tenant, target y budget). Un reinicio tras
+`kill -9` no deja huérfanos.
 
 ## Imagen reproducible
 
@@ -155,6 +217,8 @@ Configuración por variables de entorno:
 | `BIND` | Dirección de la API (por defecto `127.0.0.1:8080`) |
 | `HACKINFRA_WORK` | Directorio de trabajo de las VMs |
 | `HACKINFRA_EVIDENCE` | Directorio de evidencia (por defecto `.artifacts/evidence`) |
+| `HACKINFRA_CGROUP` | Raíz de cgroups v2 (por defecto `/sys/fs/cgroup`) |
+| `HACKINFRA_REAPER_MS` | Intervalo del reaper en ms (por defecto `15000`) |
 
 ## API
 
@@ -205,13 +269,18 @@ Idempotencia:
 
 ## Límites actuales
 
-- Estado en memoria: no sobrevive reinicios.
+- Estado en memoria: los trabajos completados no sobreviven reinicios; solo los interrumpidos se
+  restauran como `FAILED` desde el journal en disco.
 - Una VM concurrente por defecto (`MAX_CONCURRENT`).
+- Cgroups v2 dependen de delegación del host; sin ella solo aplican los límites de proceso y de
+  Firecracker.
 - El presupuesto de tokens es duro para iniciar llamadas, pero un proveedor puede devolver más
   tokens de los pedidos; el exceso queda registrado.
 - El artefacto de evidencia se guarda en filesystem local; el object store llega en M5.
 - La tarea del agente es simulada; el motor real de análisis no forma parte de este repositorio.
-- Aislamiento estructural con network namespace y `nftables`; sin `jailer` todavía.
+- El aislamiento estructural usa network namespace, `nftables` y el jail con `pivot_root`; no hay
+  usuario sin privilegios separado dentro del namespace (Firecracker corre como el usuario mapeado
+  del host).
 
 ## Estructura
 
@@ -222,6 +291,8 @@ src/job.rs         máquina de estados y contrato de trabajos
 src/worker.rs      ejecución de una investigación
 src/evidence.rs    disco de evidencia, extracción y manifiesto de hashes
 src/inference.rs   proxy de inferencia, failover y presupuesto
+src/jail.rs        jail sin privilegios, límites de proceso y cgroups
+src/reaper.rs      TTL, limpieza de huérfanos y reconciliación
 src/vm.rs          ciclo de vida Firecracker, TAP, veth, nftables y vsock
 guest/init.c       init estático del invitado y servidor vsock
 scripts/           artefactos, rootfs reproducible y pruebas

@@ -2,7 +2,9 @@ mod api;
 mod config;
 mod evidence;
 mod inference;
+mod jail;
 mod job;
+mod reaper;
 mod vm;
 mod worker;
 
@@ -39,6 +41,14 @@ async fn serve() -> Result<()> {
     ensure_outer_target()?;
     let bind = cfg.bind;
     let state = api::AppState::new(cfg);
+    let report = reaper::reconcile(&state).await?;
+    if report.reaped > 0 || report.restored > 0 {
+        println!(
+            "reconciled: reaped {} orphan microVMs, restored {} interrupted jobs",
+            report.reaped, report.restored
+        );
+    }
+    reaper::spawn(state.clone());
     let app = api::router(state);
 
     let listener = TcpListener::bind(bind)
