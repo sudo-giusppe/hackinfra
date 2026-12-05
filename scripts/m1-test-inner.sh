@@ -4,9 +4,10 @@ set -euo pipefail
 ip link set lo up
 
 export HACKINFRA_WORK=/tmp/opencode/hackinfra-m1
+export HACKINFRA_EVIDENCE=/tmp/opencode/hackinfra-m1-evidence
 export BIND=127.0.0.1:18081
 export MAX_CONCURRENT=1
-rm -rf "$HACKINFRA_WORK"
+rm -rf "$HACKINFRA_WORK" "$HACKINFRA_EVIDENCE"
 
 # Authorized target for the test: a listener inside the same network namespace.
 python3 - <<'PY' &

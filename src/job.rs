@@ -1,3 +1,4 @@
+use crate::evidence::Artifact;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -90,6 +91,12 @@ pub struct JobResult {
     pub inference_calls: u32,
     pub budget_exhausted: bool,
     pub inference_provider: Option<String>,
+    pub task_reply: String,
+    pub report: Option<serde_json::Value>,
+    pub evidence_manifest: Option<String>,
+    pub evidence_manifest_sha256: Option<String>,
+    pub evidence_image_sha256: Option<String>,
+    pub evidence_artifacts: Vec<Artifact>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -133,6 +140,9 @@ impl Job {
     pub fn validate(&self, id: &str) -> Result<()> {
         if id.is_empty() || id.len() > 64 {
             bail!("investigation_id must be 1..=64 characters");
+        }
+        if id == "." || id == ".." {
+            bail!("investigation_id may not be '.' or '..'");
         }
         if !id
             .chars()
@@ -263,5 +273,7 @@ mod tests {
         assert!(bad.validate("inv-1").is_err());
 
         assert!(job.validate("has spaces").is_err());
+        assert!(job.validate("..").is_err());
+        assert!(job.validate(".").is_err());
     }
 }

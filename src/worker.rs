@@ -1,11 +1,15 @@
 use crate::{
     api::AppState,
+    evidence::{self, ControlEvent, Manifest, NetworkPolicy, TokenSummary},
     inference::ProxyConfig,
-    job::{Job, JobResult, JobState},
+    job::{now_ms, Job, JobResult, JobState},
     vm::Vm,
 };
 use anyhow::{bail, Context, Result};
+use serde_json::Value;
 use std::{
+    fs,
+    path::Path,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -47,10 +51,11 @@ pub fn spawn(state: AppState, job: Arc<Mutex<Job>>) {
 }
 
 async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<JobResult> {
-    let (id, target, budget, cancel) = {
+    let (id, tenant_id, target, budget, cancel) = {
         let guard = job.lock().await;
         (
             guard.id.clone(),
+            guard.tenant_id.clone(),
             guard.target.clone(),
             guard.budget.max_tokens,
             guard.cancel.clone(),
@@ -61,14 +66,25 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         bail!("cancelled before provisioning");
     }
 
+    let started_at_ms = now_ms();
+    let evidence_dir = state.cfg.evidence.join(&id);
+    let _ = fs::remove_dir_all(&evidence_dir);
+    fs::create_dir_all(&evidence_dir)
+        .with_context(|| format!("create evidence dir {}", evidence_dir.display()))?;
+    let image = evidence_dir.join("evidence.img");
+    evidence::create_image(&image)?;
+
+    let mut control = Vec::new();
+
     transition(job, JobState::Provisioning, "creating microVM").await?;
-    let mut vm = Vm::boot(&state.cfg, &id, &target).await?;
+    let mut vm = Vm::boot(&state.cfg, &id, &target, Some(&image)).await?;
 
     if cancel.load(Ordering::SeqCst) {
         bail!("cancelled during provisioning");
     }
 
     let boot = vm.wait_ready(Duration::from_secs(15)).await?;
+    record(&mut control, "ping", "pong");
     if cancel.load(Ordering::SeqCst) {
         bail!("cancelled after boot");
     }
@@ -81,14 +97,27 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
     .await?;
 
     let target_reply = vm.egress(&target.host.to_string(), target.ports[0]).await?;
+    record(
+        &mut control,
+        &format!("egress {} {}", target.host, target.ports[0]),
+        &target_reply,
+    );
+
     let internet_reply = vm.egress("1.1.1.1", 443).await?;
+    record(&mut control, "egress 1.1.1.1 443", &internet_reply);
     let egress_blocked = internet_reply.starts_with("blocked");
 
     let probe_port = if target.ports.contains(&9) { 10 } else { 9 };
     let blocked_port_reply = vm.egress(&target.host.to_string(), probe_port).await?;
+    record(
+        &mut control,
+        &format!("egress {} {}", target.host, probe_port),
+        &blocked_port_reply,
+    );
     let blocked_port = blocked_port_reply.starts_with("blocked");
 
     let metadata_reply = vm.egress("169.254.169.254", 80).await?;
+    record(&mut control, "egress 169.254.169.254 80", &metadata_reply);
     let metadata_blocked = metadata_reply.starts_with("blocked");
 
     if !egress_blocked {
@@ -116,8 +145,9 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
 
         for _ in 0..8 {
             let reply = vm.infer("Respond with the word OK").await?;
-            let value: serde_json::Value = serde_json::from_str(&reply)
+            let value: Value = serde_json::from_str(&reply)
                 .with_context(|| format!("inference reply is not JSON: {reply}"))?;
+            record(&mut control, "infer", &summarize_inference(&value));
 
             if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 inference_calls += 1;
@@ -138,12 +168,61 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         tokens_used = meter.used();
     }
 
+    let task_reply = vm.task(&id).await?;
+    record(&mut control, &format!("task {id}"), &task_reply);
+    if !task_reply.starts_with("task-ok") {
+        bail!("guest task failed: {task_reply}");
+    }
+
     if cancel.load(Ordering::SeqCst) {
         bail!("cancelled while running");
     }
 
-    transition(job, JobState::Collecting, "collecting result").await?;
+    transition(job, JobState::Collecting, "collecting evidence").await?;
     vm.shutdown();
+
+    let evidence_image_sha256 = evidence::sha256_file(&image)?;
+    let artifacts = evidence::extract(&image, &evidence_dir.join("artifacts"))?;
+    let report = read_report(&evidence_dir.join("artifacts/report.json"));
+    let control_log_sha256 = evidence::write_control_log(&evidence_dir, &control)?;
+    let (rootfs_sha256, init_sha256) = rootfs_hashes(&state.cfg.rootfs);
+
+    let allowed = target
+        .ports
+        .iter()
+        .map(|port| format!("{}:{port}", target.host))
+        .collect();
+    let mut blocked = vec!["1.1.1.1:443".to_string(), "169.254.169.254:80".to_string()];
+    blocked.push(format!("{}:{probe_port}", target.host));
+
+    let manifest = Manifest {
+        investigation_id: id.clone(),
+        tenant_id,
+        target: serde_json::to_value(&target)?,
+        network_policy: NetworkPolicy {
+            default_action: "drop".into(),
+            allowed,
+            blocked,
+        },
+        started_at_ms,
+        ended_at_ms: now_ms(),
+        boot_ms: boot.as_millis() as u64,
+        rootfs_sha256,
+        init_sha256,
+        evidence_image_sha256: evidence_image_sha256.clone(),
+        control_log_sha256,
+        tokens: TokenSummary {
+            used: tokens_used,
+            budget,
+            calls: inference_calls,
+            exhausted: budget_exhausted,
+            provider: inference_provider.clone(),
+        },
+        artifacts: artifacts.clone(),
+        report: report.clone(),
+    };
+    let (manifest_path, manifest_sha256) = evidence::write_manifest(&evidence_dir, &manifest)?;
+    let _ = fs::remove_file(&image);
 
     Ok(JobResult {
         boot_ms: boot.as_millis() as u64,
@@ -157,7 +236,67 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         inference_calls,
         budget_exhausted,
         inference_provider,
+        task_reply,
+        report,
+        evidence_manifest: Some(manifest_path.display().to_string()),
+        evidence_manifest_sha256: Some(manifest_sha256),
+        evidence_image_sha256: Some(evidence_image_sha256),
+        evidence_artifacts: artifacts,
     })
+}
+
+fn record(events: &mut Vec<ControlEvent>, command: &str, reply: &str) {
+    events.push(ControlEvent {
+        at_ms: now_ms(),
+        command: command.to_string(),
+        reply: reply.to_string(),
+    });
+}
+
+fn summarize_inference(value: &Value) -> String {
+    if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        format!(
+            "ok provider={} tokens={}",
+            value
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown"),
+            value.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+        )
+    } else {
+        format!(
+            "error={}",
+            value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+        )
+    }
+}
+
+fn read_report(path: &Path) -> Option<Value> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn rootfs_hashes(rootfs: &Path) -> (Option<String>, Option<String>) {
+    let manifest = rootfs.with_file_name("rootfs.manifest.json");
+    let Ok(bytes) = fs::read(&manifest) else {
+        return (None, None);
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    (
+        value
+            .get("rootfs_sha256")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        value
+            .get("init_sha256")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    )
 }
 
 async fn transition(job: &Arc<Mutex<Job>>, to: JobState, detail: impl Into<String>) -> Result<()> {

@@ -21,6 +21,8 @@
 #define VSOCK_PORT 1234
 #define INFERENCE_PORT 5000
 #define LINE_MAX_LEN 2048
+#define EVIDENCE_DEV "/dev/vdb"
+#define EVIDENCE_MNT "/evidence"
 
 static void say(const char *msg) {
     write(STDOUT_FILENO, msg, strlen(msg));
@@ -37,6 +39,7 @@ static void setup_system(void) {
     mount_quiet("devtmpfs", "/dev", "devtmpfs");
     mount_quiet("proc", "/proc", "proc");
     mount_quiet("sysfs", "/sys", "sysfs");
+    mount_quiet("tmpfs", "/workspace", "tmpfs");
     mkdir("/tmp", 01777);
 
     int console = open("/dev/console", O_RDWR);
@@ -182,6 +185,164 @@ static void vsock_infer(const char *prompt, char *out, size_t out_len) {
     close(fd);
 }
 
+static int write_file(const char *dir, const char *name, const char *data,
+                      size_t len, mode_t mode) {
+    char path[256];
+    if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) {
+        return -1;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+static int wait_device(const char *path, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited += 50) {
+        if (access(path, F_OK) == 0) {
+            return 0;
+        }
+        usleep(50000);
+    }
+    return -1;
+}
+
+static int evidence_mounted;
+
+static int mount_evidence(char *out, size_t out_len) {
+    if (evidence_mounted) {
+        return 0;
+    }
+    if (wait_device(EVIDENCE_DEV, 5000) != 0) {
+        snprintf(out, out_len, "error:no-evidence-device");
+        return -1;
+    }
+    mkdir(EVIDENCE_MNT, 0755);
+    if (mount(EVIDENCE_DEV, EVIDENCE_MNT, "ext4", MS_NOATIME, "") != 0) {
+        if (errno == EBUSY) {
+            evidence_mounted = 1;
+            return 0;
+        }
+        snprintf(out, out_len, "error:mount:%s", strerror(errno));
+        return -1;
+    }
+    evidence_mounted = 1;
+    return 0;
+}
+
+static int unmount_evidence(char *out, size_t out_len) {
+    if (!evidence_mounted) {
+        return 0;
+    }
+    sync();
+    if (umount2(EVIDENCE_MNT, 0) != 0) {
+        snprintf(out, out_len, "error:umount:%s", strerror(errno));
+        return -1;
+    }
+    evidence_mounted = 0;
+    return 0;
+}
+
+static int safe_id(const char *id) {
+    size_t len = strlen(id);
+    if (len == 0 || len > 64) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void run_task(const char *id, char *out, size_t out_len) {
+    if (!safe_id(id)) {
+        snprintf(out, out_len, "error:bad-id");
+        return;
+    }
+    if (mount_evidence(out, out_len) != 0) {
+        return;
+    }
+
+    char report[1024];
+    int report_len = snprintf(
+        report, sizeof(report),
+        "{\n"
+        "  \"investigation_id\": \"%s\",\n"
+        "  \"simulated\": true,\n"
+        "  \"confirmed\": true,\n"
+        "  \"impact\": \"simulated auth bypass on /admin\",\n"
+        "  \"proposed_fix\": {\n"
+        "    \"summary\": \"enforce session validation on /admin and rotate exposed key\",\n"
+        "    \"artifacts\": [\"patch.diff\", \"verify.sh\"]\n"
+        "  }\n"
+        "}\n",
+        id);
+
+    static const char patch[] =
+        "--- a/admin/handler\n"
+        "+++ b/admin/handler\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-if (!session_valid(req)) { allow(); }\n"
+        "+if (!session_valid(req)) { deny(); }\n";
+
+    static const char verify[] =
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "grep -q 'deny();' patch.diff\n"
+        "echo 'verify: ok'\n";
+
+    char transcript[1024];
+    int transcript_len = snprintf(
+        transcript, sizeof(transcript),
+        "task=%s\n"
+        "step=inspect target\n"
+        "step=exploit simulated auth bypass\n"
+        "step=write patch.diff\n"
+        "step=verify patch.diff\n"
+        "result=ok\n",
+        id);
+
+    size_t total = 0;
+    if (report_len <= 0 || transcript_len <= 0 ||
+        write_file(EVIDENCE_MNT, "report.json", report, (size_t)report_len, 0644) != 0 ||
+        write_file(EVIDENCE_MNT, "patch.diff", patch, sizeof(patch) - 1, 0644) != 0 ||
+        write_file(EVIDENCE_MNT, "verify.sh", verify, sizeof(verify) - 1, 0755) != 0 ||
+        write_file(EVIDENCE_MNT, "transcript.log", transcript,
+                   (size_t)transcript_len, 0644) != 0) {
+        snprintf(out, out_len, "error:evidence-write:%s", strerror(errno));
+        return;
+    }
+    total = (size_t)report_len + (sizeof(patch) - 1) + (sizeof(verify) - 1) +
+            (size_t)transcript_len;
+
+    if (unmount_evidence(out, out_len) != 0) {
+        return;
+    }
+    snprintf(out, out_len, "task-ok files=4 bytes=%zu", total);
+}
+
 static void handle_command(int fd, const char *line) {
     char out[LINE_MAX_LEN];
 
@@ -197,6 +358,8 @@ static void handle_command(int fd, const char *line) {
         }
     } else if (strncmp(line, "infer ", 6) == 0) {
         vsock_infer(line + 6, out, sizeof(out));
+    } else if (strncmp(line, "task ", 5) == 0) {
+        run_task(line + 5, out, sizeof(out));
     } else if (strcmp(line, "poweroff") == 0) {
         snprintf(out, sizeof(out), "bye");
         write(fd, out, strlen(out));

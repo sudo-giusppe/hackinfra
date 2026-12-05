@@ -42,7 +42,12 @@ pub struct Vm {
 }
 
 impl Vm {
-    pub async fn boot(cfg: &Config, id: &str, target: &Target) -> Result<Self> {
+    pub async fn boot(
+        cfg: &Config,
+        id: &str,
+        target: &Target,
+        evidence: Option<&Path>,
+    ) -> Result<Self> {
         let idx = (VM_SEQ.fetch_add(1, Ordering::Relaxed) % SUBNET_SLOTS) + 1;
         let run_dir = cfg.work.join(id);
         let _ = fs::remove_dir_all(&run_dir);
@@ -62,7 +67,7 @@ impl Vm {
         vm.setup_netns(cfg, target).await?;
         vm.start_process(cfg)?;
         wait_api(&vm.api_sock).await?;
-        vm.configure(cfg).await?;
+        vm.configure(cfg, evidence).await?;
         api_call(
             &vm.api_sock,
             "PUT",
@@ -232,7 +237,7 @@ impl Vm {
         Ok(())
     }
 
-    async fn configure(&self, cfg: &Config) -> Result<()> {
+    async fn configure(&self, cfg: &Config, evidence: Option<&Path>) -> Result<()> {
         let boot_args = format!(
             "console=ttyS0 reboot=k panic=1 pci=off nomodules root=/dev/vda ro rootfstype=ext4 rootflags=noload init=/init ip={}::{}:255.255.255.252::eth0:off",
             self.guest_ip(),
@@ -262,6 +267,21 @@ impl Vm {
             })),
         )
         .await?;
+
+        if let Some(evidence) = evidence {
+            api_call(
+                &self.api_sock,
+                "PUT",
+                "/drives/evidence",
+                Some(json!({
+                    "drive_id": "evidence",
+                    "path_on_host": evidence,
+                    "is_root_device": false,
+                    "is_read_only": false,
+                })),
+            )
+            .await?;
+        }
 
         api_call(
             &self.api_sock,
@@ -330,6 +350,10 @@ impl Vm {
 
     pub async fn infer(&self, prompt: &str) -> Result<String> {
         vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("infer {prompt}")).await
+    }
+
+    pub async fn task(&self, id: &str) -> Result<String> {
+        vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("task {id}")).await
     }
 
     pub fn start_inference_proxy(&mut self, cfg: ProxyConfig) -> Result<Arc<TokenMeter>> {

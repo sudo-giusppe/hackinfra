@@ -8,6 +8,7 @@ pub struct Config {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub work: PathBuf,
+    pub evidence: PathBuf,
     pub bind: SocketAddr,
     pub max_concurrent: usize,
     pub providers: Vec<Provider>,
@@ -30,6 +31,9 @@ impl Config {
             .or_else(|_| std::env::var("FC_SPIKE_WORK"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/tmp/opencode/hackinfra"));
+        let evidence = std::env::var("HACKINFRA_EVIDENCE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| art.join("evidence"));
         let bind = std::env::var("BIND")
             .unwrap_or_else(|_| "127.0.0.1:8080".into())
             .parse()
@@ -72,6 +76,7 @@ impl Config {
             kernel,
             rootfs,
             work,
+            evidence,
             bind,
             max_concurrent,
             providers,

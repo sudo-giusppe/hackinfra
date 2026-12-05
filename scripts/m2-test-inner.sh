@@ -4,11 +4,12 @@ set -euo pipefail
 ip link set lo up
 
 export HACKINFRA_WORK=/tmp/opencode/hackinfra-m2
+export HACKINFRA_EVIDENCE=/tmp/opencode/hackinfra-m2-evidence
 export BIND=127.0.0.1:18082
 export MAX_CONCURRENT=1
 export INFERENCE_PROVIDERS=http://127.0.0.1:9999/v1/chat/completions
 export INFERENCE_MODEL=mock-model
-rm -rf "$HACKINFRA_WORK"
+rm -rf "$HACKINFRA_WORK" "$HACKINFRA_EVIDENCE"
 
 # Mock LLM provider. Fixed usage keeps the token accounting deterministic.
 python3 - <<'PY' &

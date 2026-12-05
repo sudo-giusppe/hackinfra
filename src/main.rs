@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod evidence;
 mod inference;
 mod job;
 mod vm;
@@ -73,7 +74,7 @@ async fn spike() -> Result<()> {
         authorization_ref: "spike".into(),
     };
 
-    let mut vm = vm::Vm::boot(&cfg, "spike", &target).await?;
+    let mut vm = vm::Vm::boot(&cfg, "spike", &target, None).await?;
     let boot = vm.wait_ready(Duration::from_secs(15)).await?;
 
     let allowed = vm.egress(vm::OUTER_TARGET_IP, 8080).await?;

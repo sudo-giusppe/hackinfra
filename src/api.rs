@@ -5,12 +5,12 @@ use crate::{
 };
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{
@@ -44,6 +44,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/investigations", post(create).get(list))
         .route("/v1/investigations/{id}", get(get_job).delete(cancel))
         .route("/v1/investigations/{id}/cancel", post(cancel))
+        .route("/v1/investigations/{id}/evidence", get(get_evidence))
+        .route(
+            "/v1/investigations/{id}/evidence/{artifact}",
+            get(get_artifact),
+        )
         .with_state(state)
 }
 
@@ -64,6 +69,13 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: format!("investigation {id} not found"),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
         }
     }
 
@@ -172,6 +184,95 @@ async fn cancel(
     };
 
     Ok((status, Json(guard.clone())))
+}
+
+async fn get_evidence(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), ApiError> {
+    let job = state
+        .jobs
+        .read()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(&id))?;
+
+    let manifest_path = {
+        let guard = job.lock().await;
+        guard
+            .result
+            .as_ref()
+            .and_then(|result| result.evidence_manifest.clone())
+    }
+    .ok_or_else(|| ApiError::conflict("evidence is not ready"))?;
+
+    let bytes = tokio::fs::read(&manifest_path)
+        .await
+        .map_err(|err| ApiError::internal(format!("read {manifest_path}: {err}")))?;
+    serde_json::from_slice::<Value>(&bytes)
+        .map_err(|err| ApiError::internal(format!("parse {manifest_path}: {err}")))?;
+
+    // Return the exact bytes so the caller can verify the manifest hash.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok((StatusCode::OK, headers, bytes))
+}
+
+async fn get_artifact(
+    State(state): State<AppState>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), ApiError> {
+    let job = state
+        .jobs
+        .read()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(&id))?;
+
+    let (manifest_path, artifact) = {
+        let guard = job.lock().await;
+        let result = guard
+            .result
+            .as_ref()
+            .ok_or_else(|| ApiError::conflict("evidence is not ready"))?;
+        let manifest = result
+            .evidence_manifest
+            .clone()
+            .ok_or_else(|| ApiError::conflict("evidence is not ready"))?;
+        let artifact = result
+            .evidence_artifacts
+            .iter()
+            .find(|artifact| artifact.name == name)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(&format!("artifact {name}")))?;
+        (manifest, artifact)
+    };
+
+    let path = std::path::Path::new(&manifest_path)
+        .parent()
+        .ok_or_else(|| ApiError::internal("invalid manifest path"))?
+        .join("artifacts")
+        .join(&artifact.name);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|err| ApiError::internal(format!("read {}: {err}", path.display())))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-evidence-sha256"),
+        HeaderValue::from_str(&artifact.sha256)
+            .map_err(|err| ApiError::internal(err.to_string()))?,
+    );
+    Ok((StatusCode::OK, headers, bytes))
 }
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
