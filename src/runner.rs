@@ -789,21 +789,33 @@ async fn execute(
 
     control.stage("validating");
     checkpoint(&vm, client, &active, control).await?;
-    let user_ref = job
+    let service_access = job
         .context
         .as_ref()
-        .and_then(|context| context.values.get("username").cloned())
+        .and_then(|context| context.service_access.as_ref());
+    let user_ref = service_access
+        .and_then(|access| access.username.clone())
+        .or_else(|| {
+            job.context
+                .as_ref()
+                .and_then(|context| context.values.get("username").cloned())
+        })
         .or_else(|| {
             job.context
                 .as_ref()
                 .and_then(|context| context.secret_refs.get("username").cloned())
         })
         .unwrap_or_default();
-    let pass_ref = job
-        .context
-        .as_ref()
-        .and_then(|context| context.secret_refs.get("password"))
-        .cloned()
+    let pass_ref = service_access
+        .and_then(|access| access.password_ref.clone())
+        .or_else(|| {
+            job.context
+                .as_ref()
+                .and_then(|context| context.secret_refs.get("password").cloned())
+        })
+        .unwrap_or_default();
+    let login_url = service_access
+        .and_then(|access| access.login_url.clone())
         .unwrap_or_default();
     let scheme = if target.ports.contains(&443) {
         "https"
@@ -823,6 +835,7 @@ async fn execute(
             scheme,
             &user_ref,
             &pass_ref,
+            &login_url,
         ),
     )
     .await?;

@@ -51,6 +51,7 @@ pub fn spawn(cfg: SecretProxyConfig) -> Result<SecretProxyHandle> {
     let listener = TcpListener::from_std(listener)?;
     let cfg = Arc::new(cfg);
     let cookies = Arc::new(std::sync::Mutex::new(String::new()));
+    let bearer = Arc::new(std::sync::Mutex::new(String::new()));
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
@@ -62,8 +63,9 @@ pub fn spawn(cfg: SecretProxyConfig) -> Result<SecretProxyHandle> {
                     let cfg = cfg.clone();
                     let client = client.clone();
                     let cookies = cookies.clone();
+                    let bearer = bearer.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = handle(stream, &cfg, &client, &cookies).await {
+                        if let Err(err) = handle(stream, &cfg, &client, &cookies, &bearer).await {
                             eprintln!("secret proxy: {err:#}");
                         }
                     });
@@ -83,6 +85,7 @@ async fn handle(
     cfg: &SecretProxyConfig,
     client: &Client,
     cookies: &std::sync::Mutex<String>,
+    bearer: &std::sync::Mutex<String>,
 ) -> Result<()> {
     let mut stream = stream;
     let mut buffer = Vec::new();
@@ -131,7 +134,7 @@ async fn handle(
     }
 
     if method == "POST" && url == "/__hackinfra/login" {
-        return login(&mut stream, cfg, client, cookies, &body).await;
+        return login(&mut stream, cfg, client, cookies, bearer, &body).await;
     }
 
     let target = headers
@@ -235,6 +238,7 @@ async fn login(
     cfg: &SecretProxyConfig,
     client: &Client,
     cookies: &std::sync::Mutex<String>,
+    bearer: &std::sync::Mutex<String>,
     body: &[u8],
 ) -> Result<()> {
     let request: serde_json::Value = serde_json::from_slice(body).context("login JSON")?;
@@ -286,6 +290,57 @@ async fn login(
             format!("/{login_path}")
         }
     );
+    if request.get("mode").and_then(|v| v.as_str()) == Some("json") {
+        let url = request
+            .get("login_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}{}",
+                    target.trim_end_matches('/'),
+                    if login_path.starts_with('/') {
+                        login_path.to_string()
+                    } else {
+                        format!("/{login_path}")
+                    }
+                )
+            });
+        for key in ["email", "username"] {
+            let response = client
+                .post(&url)
+                .json(&serde_json::json!({ key: user, "password": pass.value }))
+                .send()
+                .await
+                .context("json login request")?;
+            let status = response.status();
+            if status.as_u16() < 400 {
+                if let Some(cookie) = response
+                    .headers()
+                    .get("set-cookie")
+                    .and_then(|value| value.to_str().ok())
+                {
+                    if let Ok(mut current) = cookies.lock() {
+                        *current = merge_cookie(&current, cookie);
+                    }
+                }
+                if let Ok(value) = response.json::<serde_json::Value>().await {
+                    if let Some(token) = value
+                        .get("token")
+                        .or_else(|| value.get("access_token"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(mut current) = bearer.lock() {
+                            *current = token.to_string();
+                        }
+                    }
+                }
+                return respond(stream, 200, "{\"ok\":true}").await;
+            }
+        }
+        return respond(stream, 401, "{\"ok\":false}").await;
+    }
+
     let form = [(user_field, user), (pass_field, pass.value)];
     let response = client
         .post(&url)

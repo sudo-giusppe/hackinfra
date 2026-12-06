@@ -641,6 +641,7 @@ fn investigate(args: &[String]) -> anyhow::Result<i32> {
     let scheme = args.get(7).map(String::as_str).unwrap_or("http");
     let user_ref = args.get(8).map(String::as_str).unwrap_or("");
     let pass_ref = args.get(9).map(String::as_str).unwrap_or("");
+    let login_url = args.get(10).map(String::as_str).unwrap_or("");
     let port = ports.first().copied().unwrap_or(80);
     let display = if hostname.is_empty() {
         ip.to_string()
@@ -711,18 +712,23 @@ fn investigate(args: &[String]) -> anyhow::Result<i32> {
 
     if let Some(proxy) = &proxy {
         if !user_ref.is_empty() && !pass_ref.is_empty() {
+            let mut login = json!({
+                "target": base,
+                "login_path": login_path,
+                "user_value": user_ref,
+                "pass_ref": pass_ref,
+                "user_field": user_field,
+                "pass_field": pass_field,
+            });
+            if !login_url.is_empty() {
+                login["mode"] = json!("json");
+                login["login_url"] = json!(login_url);
+            }
             let response = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()?
                 .post(format!("{proxy}/__hackinfra/login"))
-                .json(&json!({
-                    "target": base,
-                    "login_path": login_path,
-                    "user_value": user_ref,
-                    "pass_ref": pass_ref,
-                    "user_field": user_field,
-                    "pass_field": pass_field,
-                }))
+                .json(&login)
                 .send()?;
             let value: Value = response.json().unwrap_or_else(|_| json!({"ok": false}));
             cookies = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -771,6 +777,28 @@ fn investigate(args: &[String]) -> anyhow::Result<i32> {
     let proxy_client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()?;
+    if pass_ref.is_empty() {
+        for path in paths.iter().filter(|path| {
+            let path = path.to_ascii_lowercase();
+            path.contains("login") || path.contains("auth") || path.contains("session")
+        }) {
+            let url = format!("{base}{path}");
+            if let Ok(response) = direct
+                .post(&url)
+                .header("content-type", "application/json")
+                .body("{}")
+                .send()
+            {
+                if matches!(response.status().as_u16(), 400 | 401 | 422) {
+                    auth_signal = true;
+                    transcript.push(format!(
+                        "POST {url} status={} auth-signal",
+                        response.status().as_u16()
+                    ));
+                }
+            }
+        }
+    }
     let mut results: Vec<(String, u16, usize, String)> = Vec::new();
     for path in &paths {
         let url = format!("{base}{path}");

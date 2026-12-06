@@ -147,7 +147,9 @@ pub struct Finding {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobContext {
+    #[serde(default)]
     pub request_id: String,
+    #[serde(default)]
     pub message: String,
     #[serde(default)]
     pub values: std::collections::BTreeMap<String, String>,
@@ -155,6 +157,20 @@ pub struct JobContext {
     pub note: Option<String>,
     #[serde(default)]
     pub secret_refs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub service_access: Option<ServiceAccess>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceAccess {
+    #[serde(default)]
+    pub login_url: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub password_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

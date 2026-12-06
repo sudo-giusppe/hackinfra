@@ -500,6 +500,7 @@ impl Vm {
         scheme: &str,
         user_ref: &str,
         pass_ref: &str,
+        login_url: &str,
     ) -> Result<String> {
         let ports = ports
             .iter()
@@ -510,7 +511,7 @@ impl Vm {
             &self.vsock_uds,
             VSOCK_PORT,
             &format!(
-                "investigate {id} {host} {ports} {hostname} {proxy_ip} {scheme} {user_ref} {pass_ref}"
+                "investigate {id} {host} {ports} {hostname} {proxy_ip} {scheme} {user_ref} {pass_ref} {login_url}"
             ),
             Duration::from_secs(240),
         )

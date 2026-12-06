@@ -390,7 +390,8 @@ static void run_scan(const char *id, const char *host, const char *ports,
 static void run_investigate(const char *id, const char *host, const char *ports,
                             const char *hostname, const char *proxy,
                             const char *scheme, const char *user_ref,
-                            const char *pass_ref, char *out, size_t out_len) {
+                            const char *pass_ref, const char *login_url,
+                            char *out, size_t out_len) {
     if (!safe_id(id)) {
         snprintf(out, out_len, "error:bad-id");
         return;
@@ -406,7 +407,7 @@ static void run_investigate(const char *id, const char *host, const char *ports,
     }
     if (pid == 0) {
         execl("/agent", "agent", "investigate", id, host, ports, hostname,
-              proxy, scheme, user_ref, pass_ref, (char *)NULL);
+              proxy, scheme, user_ref, pass_ref, login_url, (char *)NULL);
         _exit(127);
     }
     int status = 0;
@@ -467,11 +468,13 @@ static void handle_command(int fd, const char *line) {
         char scheme[16] = {0};
         char user_ref[64] = {0};
         char pass_ref[64] = {0};
-        int n = sscanf(line + 12, "%63s %63s %255s %255s %63s %15s %63s %63s",
-                       id, host, ports, hostname, proxy, scheme, user_ref, pass_ref);
+        char login_url[512] = {0};
+        int n = sscanf(line + 12, "%63s %63s %255s %255s %63s %15s %63s %63s %511s",
+                       id, host, ports, hostname, proxy, scheme, user_ref, pass_ref,
+                       login_url);
         if (n >= 7) {
             run_investigate(id, host, ports, hostname, proxy, scheme, user_ref,
-                            pass_ref, out, sizeof(out));
+                            pass_ref, login_url, out, sizeof(out));
         } else {
             snprintf(out, sizeof(out), "error:usage");
         }
