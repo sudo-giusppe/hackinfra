@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobState {
     Requested,
@@ -15,6 +15,7 @@ pub enum JobState {
     Scheduled,
     Provisioning,
     Running,
+    Paused,
     Collecting,
     Destroyed,
     Failed,
@@ -22,6 +23,37 @@ pub enum JobState {
 }
 
 impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "REQUESTED",
+            Self::Validated => "VALIDATED",
+            Self::Scheduled => "SCHEDULED",
+            Self::Provisioning => "PROVISIONING",
+            Self::Running => "RUNNING",
+            Self::Paused => "PAUSED",
+            Self::Collecting => "COLLECTING",
+            Self::Destroyed => "DESTROYED",
+            Self::Failed => "FAILED",
+            Self::Cancelled => "CANCELLED",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "REQUESTED" => Self::Requested,
+            "VALIDATED" => Self::Validated,
+            "SCHEDULED" => Self::Scheduled,
+            "PROVISIONING" => Self::Provisioning,
+            "RUNNING" => Self::Running,
+            "PAUSED" => Self::Paused,
+            "COLLECTING" => Self::Collecting,
+            "DESTROYED" => Self::Destroyed,
+            "FAILED" => Self::Failed,
+            "CANCELLED" => Self::Cancelled,
+            _ => return None,
+        })
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Destroyed | Self::Failed | Self::Cancelled)
     }
@@ -32,6 +64,8 @@ impl JobState {
             | (Self::Validated, Self::Scheduled)
             | (Self::Scheduled, Self::Provisioning)
             | (Self::Provisioning, Self::Running)
+            | (Self::Running, Self::Paused)
+            | (Self::Paused, Self::Running)
             | (Self::Running, Self::Collecting)
             | (Self::Collecting, Self::Destroyed) => true,
             (from, Self::Cancelled) if !from.is_terminal() => true,
@@ -41,6 +75,7 @@ impl JobState {
                 | Self::Scheduled
                 | Self::Provisioning
                 | Self::Running
+                | Self::Paused
                 | Self::Collecting,
                 Self::Failed,
             ) => true,
@@ -63,6 +98,96 @@ pub struct Budget {
     pub deadline_seconds: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    #[default]
+    Investigation,
+    Scan,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Investigation => "investigation",
+            Self::Scan => "scan",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "investigation" => Some(Self::Investigation),
+            "scan" => Some(Self::Scan),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ScanScope {
+    Repo {
+        repo: String,
+        #[serde(rename = "ref")]
+        git_ref: String,
+    },
+    Network {
+        host: IpAddr,
+        ports: Vec<u16>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScanSpec {
+    pub trigger: String,
+    pub scope: ScanScope,
+    #[serde(default)]
+    pub authorization_ref: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Progress {
+    pub stage: String,
+    pub tokens_used: u64,
+    pub inference_provider: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PauseState {
+    pub requested: bool,
+    pub paused_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EgressBlock {
+    pub target: String,
+    pub count: u64,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EgressSummary {
+    pub allowed: Vec<String>,
+    pub blocked: Vec<EgressBlock>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderSwitch {
+    pub from: Option<String>,
+    pub to: String,
+    pub at_ms: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderHealth {
+    pub name: String,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub last_ok_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub mode: String,
@@ -70,18 +195,35 @@ pub struct Finding {
     pub corpus_id: Option<String>,
     #[serde(default)]
     pub hint: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub cve: Option<String>,
+    #[serde(default)]
+    pub cwe: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateRequest {
     pub investigation_id: Option<String>,
     pub tenant_id: String,
-    pub target: Target,
+    #[serde(default)]
+    pub target: Option<Target>,
     pub budget: Budget,
     #[serde(default)]
     pub finding: Option<Finding>,
     #[serde(default)]
     pub callback_url: Option<String>,
+    #[serde(default)]
+    pub kind: Option<JobKind>,
+    #[serde(default)]
+    pub scan: Option<ScanSpec>,
+    #[serde(default)]
+    pub parent_scan_id: Option<String>,
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -102,14 +244,14 @@ pub struct Decision {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub at_ms: u64,
     pub state: JobState,
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sandbox {
     pub id: String,
     pub jail_root: String,
@@ -123,7 +265,7 @@ pub struct Sandbox {
     pub cgroup: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobResult {
     pub boot_ms: u64,
     pub reachable: bool,
@@ -143,6 +285,12 @@ pub struct JobResult {
     pub evidence_image_sha256: Option<String>,
     pub evidence_artifacts: Vec<Artifact>,
     pub sandbox: Sandbox,
+    #[serde(default)]
+    pub egress: Option<EgressSummary>,
+    #[serde(default)]
+    pub provider_switches: Vec<ProviderSwitch>,
+    #[serde(default)]
+    pub findings: Vec<serde_json::Value>,
 }
 
 /// Minimal record persisted to disk so a restart can report interrupted jobs.
@@ -150,23 +298,38 @@ pub struct JobResult {
 pub struct JobJournal {
     pub id: String,
     pub tenant_id: String,
-    pub target: Target,
+    #[serde(default)]
+    pub target: Option<Target>,
     pub budget: Budget,
     pub created_at_ms: u64,
     #[serde(default)]
     pub finding: Option<Finding>,
     #[serde(default)]
     pub callback_url: Option<String>,
+    #[serde(default)]
+    pub kind: JobKind,
+    #[serde(default)]
+    pub scan: Option<ScanSpec>,
+    #[serde(default)]
+    pub parent_scan_id: Option<String>,
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub tenant_id: String,
-    pub target: Target,
+    pub target: Option<Target>,
     pub budget: Budget,
     pub finding: Option<Finding>,
     pub callback_url: Option<String>,
+    pub kind: JobKind,
+    pub scan: Option<ScanSpec>,
+    pub parent_scan_id: Option<String>,
+    pub secret_refs: Vec<String>,
+    pub progress: Option<Progress>,
+    pub pause: PauseState,
     pub state: JobState,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -174,6 +337,7 @@ pub struct Job {
     pub result: Option<JobResult>,
     pub decision: Option<Decision>,
     pub error: Option<String>,
+    pub error_code: Option<String>,
     #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
 }
@@ -188,6 +352,12 @@ impl Job {
             budget: request.budget.clone(),
             finding: request.finding.clone(),
             callback_url: request.callback_url.clone(),
+            kind: request.kind.unwrap_or_default(),
+            scan: request.scan.clone(),
+            parent_scan_id: request.parent_scan_id.clone(),
+            secret_refs: request.secret_refs.clone(),
+            progress: None,
+            pause: PauseState::default(),
             state: JobState::Requested,
             created_at_ms: now,
             updated_at_ms: now,
@@ -199,6 +369,7 @@ impl Job {
             result: None,
             decision: None,
             error: None,
+            error_code: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -212,6 +383,10 @@ impl Job {
             created_at_ms: self.created_at_ms,
             finding: self.finding.clone(),
             callback_url: self.callback_url.clone(),
+            kind: self.kind,
+            scan: self.scan.clone(),
+            parent_scan_id: self.parent_scan_id.clone(),
+            secret_refs: self.secret_refs.clone(),
         }
     }
 
@@ -226,6 +401,12 @@ impl Job {
             budget: journal.budget,
             finding: journal.finding,
             callback_url: journal.callback_url,
+            kind: journal.kind,
+            scan: journal.scan,
+            parent_scan_id: journal.parent_scan_id,
+            secret_refs: journal.secret_refs,
+            progress: None,
+            pause: PauseState::default(),
             state: JobState::Failed,
             created_at_ms: journal.created_at_ms,
             updated_at_ms: now,
@@ -244,6 +425,7 @@ impl Job {
             result: None,
             decision: None,
             error: Some(detail),
+            error_code: Some("internal".into()),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -284,6 +466,17 @@ impl Job {
             if finding.hint.as_deref().unwrap_or("").len() > 2048 {
                 bail!("finding.hint is too long");
             }
+            if finding.title.as_deref().unwrap_or("").len() > 256 {
+                bail!("finding.title is too long");
+            }
+            if let Some(severity) = &finding.severity {
+                if !matches!(
+                    severity.as_str(),
+                    "critical" | "high" | "medium" | "low" | "info"
+                ) {
+                    bail!("finding.severity must be critical, high, medium, low or info");
+                }
+            }
         }
         if let Some(url) = &self.callback_url {
             if url.len() > 2048 {
@@ -296,23 +489,55 @@ impl Job {
                 bail!("callback_url contains invalid characters");
             }
         }
-        if self.target.ports.is_empty() {
-            bail!("target.ports must contain at least one port");
+        match self.kind {
+            JobKind::Investigation => {
+                let target = self
+                    .target
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("target is required for an investigation"))?;
+                validate_target(target)?;
+            }
+            JobKind::Scan => {
+                let scan = self
+                    .scan
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("scan is required for a scan job"))?;
+                if !matches!(scan.trigger.as_str(), "initial" | "change" | "manual") {
+                    bail!("scan.trigger must be initial, change or manual");
+                }
+                if scan.authorization_ref.trim().is_empty() {
+                    bail!("scan.authorization_ref is required");
+                }
+                match &scan.scope {
+                    ScanScope::Repo { repo, git_ref } => {
+                        if repo.trim().is_empty() || git_ref.trim().is_empty() {
+                            bail!("scan.scope.repo and scan.scope.ref are required");
+                        }
+                    }
+                    ScanScope::Network { host, ports } => {
+                        if *host == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                            || host.is_multicast()
+                            || !host.is_ipv4()
+                        {
+                            bail!("scan.scope.host must be a concrete IPv4 unicast address");
+                        }
+                        if ports.is_empty() || ports.contains(&0) {
+                            bail!("scan.scope.ports must be 1..=65535");
+                        }
+                    }
+                }
+            }
         }
-        if self.target.ports.contains(&0) {
-            bail!("target.ports must be 1..=65535");
-        }
-        if self.target.criticality.trim().is_empty() {
-            bail!("target.criticality is required");
-        }
-        if self.target.authorization_ref.trim().is_empty() {
-            bail!("target.authorization_ref is required");
-        }
-        if self.target.host.is_unspecified() || self.target.host.is_multicast() {
-            bail!("target.host must be a concrete unicast address");
-        }
-        if !self.target.host.is_ipv4() {
-            bail!("target.host must be IPv4 in v1");
+        if self.secret_refs.len() > 16
+            || self.secret_refs.iter().any(|value| {
+                value.is_empty()
+                    || value.len() > 64
+                    || !value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+        {
+            bail!("secret_refs must contain at most 16 safe references");
         }
         if self.budget.max_tokens == 0 {
             bail!("budget.max_tokens must be greater than zero");
@@ -338,6 +563,28 @@ impl Job {
     }
 }
 
+fn validate_target(target: &Target) -> Result<()> {
+    if target.ports.is_empty() {
+        bail!("target.ports must contain at least one port");
+    }
+    if target.ports.contains(&0) {
+        bail!("target.ports must be 1..=65535");
+    }
+    if target.criticality.trim().is_empty() {
+        bail!("target.criticality is required");
+    }
+    if target.authorization_ref.trim().is_empty() {
+        bail!("target.authorization_ref is required");
+    }
+    if target.host.is_unspecified() || target.host.is_multicast() {
+        bail!("target.host must be a concrete unicast address");
+    }
+    if !target.host.is_ipv4() {
+        bail!("target.host must be IPv4 in v1");
+    }
+    Ok(())
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -353,18 +600,22 @@ mod tests {
         CreateRequest {
             investigation_id: None,
             tenant_id: "acme".into(),
-            target: Target {
+            target: Some(Target {
                 host: "203.0.113.10".parse().unwrap(),
                 ports: vec![443],
                 criticality: "high".into(),
                 authorization_ref: "authz-1".into(),
-            },
+            }),
             budget: Budget {
                 max_tokens: 1000,
                 deadline_seconds: 60,
             },
             finding: None,
             callback_url: None,
+            kind: None,
+            scan: None,
+            parent_scan_id: None,
+            secret_refs: Vec::new(),
         }
     }
 
@@ -406,7 +657,7 @@ mod tests {
         assert!(job.validate("inv-1").is_ok());
 
         let mut bad = job.clone();
-        bad.target.ports.clear();
+        bad.target.as_mut().unwrap().ports.clear();
         assert!(bad.validate("inv-1").is_err());
 
         let mut bad = job.clone();
@@ -414,7 +665,7 @@ mod tests {
         assert!(bad.validate("inv-1").is_err());
 
         let mut bad = job.clone();
-        bad.target.host = "0.0.0.0".parse().unwrap();
+        bad.target.as_mut().unwrap().host = "0.0.0.0".parse().unwrap();
         assert!(bad.validate("inv-1").is_err());
 
         assert!(job.validate("has spaces").is_err());

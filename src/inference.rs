@@ -4,14 +4,16 @@
 // Firecracker to the Unix socket `<vsock_uds>_5000`. The proxy keeps provider
 // credentials on the host, handles provider failover and enforces a hard token
 // budget per investigation.
+use crate::job::{now_ms, ProviderHealth, ProviderSwitch};
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -63,8 +65,22 @@ impl TokenMeter {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ProxySnapshot {
+    pub switches: Vec<ProviderSwitch>,
+    pub health: Vec<ProviderHealth>,
+}
+
+#[derive(Default)]
+struct ProxyStats {
+    switches: Mutex<Vec<ProviderSwitch>>,
+    health: Mutex<HashMap<String, ProviderHealth>>,
+    current: Mutex<Option<String>>,
+}
+
 pub struct ProxyHandle {
     meter: Arc<TokenMeter>,
+    stats: Arc<ProxyStats>,
     task: JoinHandle<()>,
 }
 
@@ -73,9 +89,62 @@ impl ProxyHandle {
         self.meter.clone()
     }
 
+    pub fn snapshot(&self) -> ProxySnapshot {
+        snapshot(&self.stats)
+    }
+
     pub fn abort(self) {
         self.task.abort();
     }
+}
+
+fn snapshot(stats: &ProxyStats) -> ProxySnapshot {
+    let switches = stats.switches.lock().map(|v| v.clone()).unwrap_or_default();
+    let mut health: Vec<ProviderHealth> = stats
+        .health
+        .lock()
+        .map(|map| map.values().cloned().collect())
+        .unwrap_or_default();
+    health.sort_by(|a: &ProviderHealth, b| a.name.cmp(&b.name));
+    ProxySnapshot { switches, health }
+}
+
+fn record_health(stats: &ProxyStats, name: &str, error: Option<String>) {
+    let mut map = stats.health.lock().unwrap();
+    let entry = map
+        .entry(name.to_string())
+        .or_insert_with(|| ProviderHealth {
+            name: name.to_string(),
+            status: "ok".into(),
+            last_error: None,
+            last_ok_ms: None,
+        });
+    match error {
+        Some(error) => {
+            entry.status = "down".into();
+            entry.last_error = Some(error);
+        }
+        None => {
+            entry.status = "ok".into();
+            entry.last_error = None;
+            entry.last_ok_ms = Some(now_ms());
+        }
+    }
+}
+
+fn record_switch(stats: &ProxyStats, from: Option<String>, to: &str, reason: String) {
+    if from.as_deref() == Some(to) {
+        return;
+    }
+    if let Some(from) = from {
+        stats.switches.lock().unwrap().push(ProviderSwitch {
+            from: Some(from),
+            to: to.to_string(),
+            at_ms: now_ms(),
+            reason,
+        });
+    }
+    *stats.current.lock().unwrap() = Some(to.to_string());
 }
 
 pub fn spawn(vsock_uds: &Path, cfg: ProxyConfig) -> Result<ProxyHandle> {
@@ -86,7 +155,9 @@ pub fn spawn(vsock_uds: &Path, cfg: ProxyConfig) -> Result<ProxyHandle> {
     listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(listener)?;
     let meter = Arc::new(TokenMeter::new(cfg.budget));
+    let stats = Arc::new(ProxyStats::default());
     let task_meter = meter.clone();
+    let task_stats = stats.clone();
     let client = Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -98,9 +169,10 @@ pub fn spawn(vsock_uds: &Path, cfg: ProxyConfig) -> Result<ProxyHandle> {
                 Ok((stream, _)) => {
                     let cfg = cfg.clone();
                     let meter = task_meter.clone();
+                    let stats = task_stats.clone();
                     let client = client.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = handle(stream, &cfg, &meter, &client).await {
+                        if let Err(err) = handle(stream, &cfg, &meter, &stats, &client).await {
                             eprintln!("inference proxy: {err:#}");
                         }
                     });
@@ -113,7 +185,7 @@ pub fn spawn(vsock_uds: &Path, cfg: ProxyConfig) -> Result<ProxyHandle> {
         }
     });
 
-    Ok(ProxyHandle { meter, task })
+    Ok(ProxyHandle { meter, stats, task })
 }
 
 fn socket_path(vsock_uds: &Path) -> std::path::PathBuf {
@@ -124,6 +196,7 @@ async fn handle(
     stream: UnixStream,
     cfg: &ProxyConfig,
     meter: &Arc<TokenMeter>,
+    stats: &ProxyStats,
     client: &Client,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
@@ -160,9 +233,14 @@ async fn handle(
     let max_tokens = remaining.min(512);
     let mut errors = Vec::new();
 
+    let mut first_error: Option<String> = None;
     for provider in &cfg.providers {
         match call_provider(client, provider, &prompt, max_tokens).await {
             Ok((content, tokens)) => {
+                record_health(stats, &provider.name, None);
+                let current = stats.current.lock().unwrap().clone();
+                let reason = first_error.clone().unwrap_or_else(|| "failover".into());
+                record_switch(stats, current, &provider.name, reason);
                 let used = meter.record(tokens);
                 return write_json(
                     reader.get_mut(),
@@ -176,7 +254,22 @@ async fn handle(
                 )
                 .await;
             }
-            Err(err) => errors.push(format!("{}: {err:#}", provider.name)),
+            Err(err) => {
+                let detail = format!("{err:#}");
+                record_health(stats, &provider.name, Some(detail.clone()));
+                if first_error.is_none() {
+                    first_error = Some(detail.clone());
+                }
+                if stats
+                    .current
+                    .lock()
+                    .map(|value| value.is_none())
+                    .unwrap_or(false)
+                {
+                    *stats.current.lock().unwrap() = Some(provider.name.clone());
+                }
+                errors.push(format!("{}: {detail}", provider.name));
+            }
         }
     }
 

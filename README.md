@@ -3,8 +3,9 @@
 Plataforma white hat de análisis y remediación de vulnerabilidades. Este repositorio arranca con
 el subsistema de microVMs aisladas.
 
-- Frontend Vecrcel
-- Backend railway
+- Frontend: Vercel
+- Control plane, Postgres y Bucket: Railway
+- Ejecución de microVMs: runner con KVM (laptop en el demo)
 
 ## Estado
 
@@ -20,6 +21,44 @@ el subsistema de microVMs aisladas.
       VM/proceso, reaper por TTL y reconciliación al arrancar.
 - [x] **M5**: contrato con la plataforma (eventos, reporte aprobable, decisión) y cuotas
       multi-tenant (concurrencia, tokens por ventana, evidencia).
+- [x] **Demo Railway**: control plane DB-backed, runner por pull, evidencia en Bucket,
+      progreso, pausa/reanudación, scans simulados, secretos HTTP y códigos de error.
+
+## Demo: Railway + laptop
+
+Railway no ejecuta Firecracker: no expone `/dev/kvm` ni contenedores privilegiados. El demo separa
+el control plane de la ejecución:
+
+```
+Vercel frontend
+      |
+Railway: API + Postgres + Bucket
+      |
+   HTTPS saliente
+      |
+Laptop: runner KVM + Firecracker
+```
+
+- El control plane corre con `hackinfra serve` y `DATABASE_URL`.
+- El runner corre con `hackinfra runner` y `CONTROL_URL`.
+- El runner no expone puertos: pide leases y reporta por HTTPS.
+- Postgres y el Bucket no son accesibles desde la laptop.
+- La evidencia se sube con URLs presignadas.
+- El modo sin `DATABASE_URL` sigue siendo el servidor en memoria de M0–M5 para tests locales.
+
+Guías:
+
+- [`docs/RUNNER_API.md`](docs/RUNNER_API.md): contrato laptop → API.
+- [`docs/RAILWAY.md`](docs/RAILWAY.md): deploy, variables y runner.
+- [`scale/`](scale/README.md): lo que falta para producción, HA y clientes reales.
+
+Demo local completo, con Postgres efímero y Firecracker real:
+
+```bash
+make test-demo
+```
+
+Requiere binarios de PostgreSQL (`initdb`, `pg_ctl`, `createdb`) y `/dev/kvm`.
 
 ## Requisitos
 
@@ -38,6 +77,7 @@ make test-m2    # allowlist de red + proxy de inferencia
 make test-m3    # rootfs reproducible + agente + evidencia
 make test-m4    # jail + límites + reaper + reconciliación
 make test-m5    # eventos, reporte, aprobación y cuotas multi-tenant
+make test-demo  # control plane + runner + Postgres + features del demo
 ```
 
 `make run` descarga Firecracker 1.18 y el kernel 6.1.188 en `.artifacts/`, compila un `init`
@@ -116,6 +156,9 @@ PASS M5 platform contract + multi-tenant quotas
 ```
 
 ## Plataforma y cuotas
+
+Esta sección describe el modo en memoria de M0–M5. El modo Railway usa Postgres y el contrato de
+`docs/RUNNER_API.md`; las cuotas persistentes y el outbox quedan en `scale/`.
 
 Contrato de entrada: además de `target` y `budget`, se aceptan `finding` (`mode`, `corpus_id`,
 `hint`) y `callback_url`. Si no se envía `investigation_id`, el servidor genera
@@ -288,6 +331,12 @@ unshare -Urn --map-root-user env BIND=127.0.0.1:8080 \
 | `GET` | `/v1/investigations` | Lista investigaciones |
 | `GET` | `/v1/investigations/{id}` | Estado y eventos de una investigación |
 | `POST` | `/v1/investigations/{id}/cancel` | Solicita cancelación |
+| `POST` | `/v1/investigations/{id}/pause` | Pausa una VM en `RUNNING` |
+| `POST` | `/v1/investigations/{id}/resume` | Reanuda una VM pausada |
+| `POST` | `/v1/investigations/{id}/apply` | Envía el fix aprobado al webhook de PR |
+| `GET` | `/v1/providers` | Salud de proveedores de inferencia |
+| `GET` | `/v1/capabilities` | Features disponibles para el frontend |
+| `POST` | `/v1/secrets` | Registra un secreto de prueba (cifrado) |
 | `GET` | `/v1/investigations/{id}/report` | Reporte aprobable para la plataforma |
 | `POST` | `/v1/investigations/{id}/decision` | Registra aprobación o rechazo |
 | `GET` | `/v1/investigations/{id}/evidence` | Manifiesto de evidencia (bytes exactos) |
@@ -313,7 +362,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/investigations \
 ```
 
 Estados: `REQUESTED -> VALIDATED -> SCHEDULED -> PROVISIONING -> RUNNING -> COLLECTING ->
-DESTROYED`, con salidas a `FAILED` o `CANCELLED`.
+DESTROYED`, con `RUNNING ↔ PAUSED` y salidas a `FAILED` o `CANCELLED`.
 
 Idempotencia:
 
@@ -323,38 +372,51 @@ Idempotencia:
 
 ## Límites actuales
 
-- Estado en memoria: los trabajos completados no sobreviven reinicios; solo los interrumpidos se
-  restauran como `FAILED` desde el journal en disco.
-- Una VM concurrente por defecto (`MAX_CONCURRENT`).
+El demo no es producción. El detalle completo está en [`scale/demo-gaps.md`](scale/demo-gaps.md).
+
+- El modo DB (Railway) persiste en Postgres; el modo sin `DATABASE_URL` sigue en memoria para
+  M0–M5.
+- Un runner en la laptop; sin HA. Si duerme o pierde red, el job falla o queda encolado.
+- Tokens estáticos de API y runner; no hay OIDC/mTLS. La API debe quedar detrás de Vercel o de la
+  red privada.
 - Cgroups v2 dependen de delegación del host; sin ella solo aplican los límites de proceso y de
   Firecracker.
 - El presupuesto de tokens es duro para iniciar llamadas, pero un proveedor puede devolver más
   tokens de los pedidos; el exceso queda registrado.
-- El artefacto de evidencia se guarda en filesystem local; el object store llega en M5.
-- La tarea del agente es simulada; el motor real de análisis no forma parte de este repositorio.
-- El aislamiento estructural usa network namespace, `nftables` y el jail con `pivot_root`; no hay
-  usuario sin privilegios separado dentro del namespace (Firecracker corre como el usuario mapeado
-  del host).
-- El registro append-only con cadena `prev_hash` no está implementado; manifiesto, artefactos y
-  decisión tienen hashes individuales.
-- `callback_url` se usa tal cual (solo `http`/`https`): la API debe exponerse únicamente a la
-  plataforma, no a clientes no confiables.
+- La evidencia va al Bucket en Railway o a filesystem local en tests; no hay object lock,
+  versionado ni retención automática.
+- Los scans y la tarea del agente son simulados; el motor real no forma parte de este repo.
+- `egress.blocked` reporta probes del runner, no todos los intentos del agente.
+- Secretos: solo HTTP con proxy inyector; HTTPS/SSH no están soportados.
+- Aplicar el parche depende de `APPLY_WEBHOOK`; no abre un PR por sí mismo.
+- Sin cadena `prev_hash`; manifiesto, artefactos y decisión tienen hashes individuales.
+- `callback_url` se usa tal cual (solo `http`/`https`).
+- El runner no dropea capabilities ni crea PID namespace; el jail usa `pivot_root` y seccomp de
+  Firecracker.
 
 ## Estructura
 
 ```
-src/main.rs        CLI: serve | spike
-src/api.rs         rutas HTTP y estado compartido
+src/main.rs        CLI: serve | runner | spike
+src/api.rs         API en memoria de M0–M5
+src/control.rs     control plane DB-backed para Railway
+src/store.rs       Postgres: jobs, leases, evidencia, decisiones, secretos
+src/runner.rs      runner: lease, Firecracker, progreso, evidencia
 src/job.rs         máquina de estados y contrato de trabajos
-src/worker.rs      ejecución de una investigación
-src/events.rs      webhooks de estado, reporte y decisión
+src/worker.rs      ejecución legacy de una investigación
+src/events.rs      webhooks legacy de estado
 src/evidence.rs    disco de evidencia, extracción y manifiesto de hashes
-src/inference.rs   proxy de inferencia, failover y presupuesto
-src/quota.rs       cuotas por tenant y contabilidad de uso
+src/inference.rs   proxy de inferencia, failover, salud y switches
+src/quota.rs       cuotas legacy por tenant
 src/jail.rs        jail sin privilegios, límites de proceso y cgroups
-src/reaper.rs      TTL, limpieza de huérfanos y reconciliación
+src/reaper.rs      TTL legacy y reconciliación
+src/storage.rs     evidencia S3 o filesystem
+src/secrets.rs     cifrado AES-GCM de secretos
+src/secret_proxy.rs proxy HTTP que inyecta credenciales
 src/vm.rs          ciclo de vida Firecracker, TAP, veth, nftables y vsock
 guest/init.c       init estático del invitado y servidor vsock
+docs/              contrato del runner y deploy Railway
+scale/             plan de producción, HA y gaps del demo
 scripts/           artefactos, rootfs reproducible y pruebas
 ```
 

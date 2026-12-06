@@ -122,7 +122,7 @@ impl Vm {
         format!("10.200.{}.2", self.idx)
     }
 
-    fn vpeer_ip(&self) -> String {
+    pub fn vpeer_ip(&self) -> String {
         format!("10.200.{}.1", self.idx)
     }
 
@@ -282,6 +282,30 @@ impl Vm {
 
     pub fn sandbox(&self) -> Sandbox {
         self.sandbox.clone()
+    }
+
+    pub fn provider_snapshot(&self) -> Option<inference::ProxySnapshot> {
+        self.proxy.as_ref().map(|proxy| proxy.snapshot())
+    }
+
+    pub async fn pause(&self) -> Result<()> {
+        api_call(
+            &self.api_sock,
+            "PATCH",
+            "/vm",
+            Some(json!({"state": "Paused"})),
+        )
+        .await
+    }
+
+    pub async fn resume(&self) -> Result<()> {
+        api_call(
+            &self.api_sock,
+            "PATCH",
+            "/vm",
+            Some(json!({"state": "Resumed"})),
+        )
+        .await
     }
 
     async fn configure(&self, evidence: Option<&Path>) -> Result<()> {
@@ -510,6 +534,7 @@ fn apply_allowlist(pid: u32, tap: &str, target: &Target) -> Result<()> {
   chain input {{
     type filter hook input priority 0; policy drop;
     iifname "lo" accept
+    iifname "{tap}" tcp dport 8088 accept
     ct state established,related accept
   }}
 }}

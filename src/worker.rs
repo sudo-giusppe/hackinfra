@@ -67,6 +67,8 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         )
     };
 
+    let target = target.context("target is required for an investigation")?;
+
     if cancel.load(Ordering::SeqCst) {
         bail!("cancelled before provisioning");
     }
@@ -265,6 +267,9 @@ async fn run_investigation(state: &AppState, job: &Arc<Mutex<Job>>) -> Result<Jo
         evidence_image_sha256: Some(evidence_image_sha256),
         evidence_artifacts: artifacts,
         sandbox,
+        egress: None,
+        provider_switches: Vec::new(),
+        findings: Vec::new(),
     })
 }
 

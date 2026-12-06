@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod control;
 mod events;
 mod evidence;
 mod inference;
@@ -7,6 +8,11 @@ mod jail;
 mod job;
 mod quota;
 mod reaper;
+mod runner;
+mod secret_proxy;
+mod secrets;
+mod storage;
+mod store;
 mod vm;
 mod worker;
 
@@ -24,10 +30,17 @@ use tokio::{
 async fn main() {
     let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     let result = match command.as_str() {
-        "serve" => serve().await,
+        "serve" => {
+            if std::env::var("DATABASE_URL").is_ok() {
+                control::serve().await
+            } else {
+                serve_legacy().await
+            }
+        }
+        "runner" => runner::serve().await,
         "spike" => spike().await,
         other => {
-            eprintln!("unknown command {other:?}; use serve or spike");
+            eprintln!("unknown command {other:?}; use serve, runner or spike");
             std::process::exit(2);
         }
     };
@@ -38,7 +51,7 @@ async fn main() {
     }
 }
 
-async fn serve() -> Result<()> {
+async fn serve_legacy() -> Result<()> {
     let cfg = Config::load()?;
     ensure_outer_target()?;
     let bind = cfg.bind;

@@ -1,0 +1,1 @@
+ALTER TABLE investigations ALTER COLUMN target DROP NOT NULL;
