@@ -241,6 +241,27 @@ impl Vm {
                 &vpeer,
             ])?;
             ip(&["link", "set", &vpeer, "up"])?;
+            let _ = Command::new("iptables")
+                .args([
+                    "-I", "INPUT", "-i", &vpeer, "-p", "tcp", "--dport", "8088", "-j", "ACCEPT",
+                ])
+                .output();
+            for port in &target.ports {
+                let _ = Command::new("iptables")
+                    .args([
+                        "-I",
+                        "INPUT",
+                        "-i",
+                        &vpeer,
+                        "-p",
+                        "tcp",
+                        "--dport",
+                        &port.to_string(),
+                        "-j",
+                        "ACCEPT",
+                    ])
+                    .output();
+            }
             ip(&[
                 "route",
                 "add",
@@ -671,6 +692,8 @@ fn apply_allowlist(pid: u32, idx: u32, tap: &str, target: &Target) -> Result<()>
         r#"table inet {table} {{
   chain forward {{
     type filter hook forward priority 0; policy accept;
+    iifname "{tap}" ip daddr 10.200.{idx}.1 tcp dport 8088 accept
+    iifname "{tap}" ip daddr 172.16.{idx}.1 tcp dport 8088 accept
     iifname "{tap}" ip daddr != {host} drop
     iifname "{tap}" tcp dport != {{ {ports} }} drop
   }}
