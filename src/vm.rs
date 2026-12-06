@@ -211,6 +211,7 @@ impl Vm {
              echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter",
         )?;
 
+        setup_host_nat(self.idx)?;
         apply_allowlist(pid, &tap, target)?;
         Ok(())
     }
@@ -467,6 +468,14 @@ impl Vm {
         let _ = Command::new("ip")
             .args(["link", "del", &self.vpeer()])
             .output();
+        let _ = Command::new("nft")
+            .args([
+                "delete",
+                "table",
+                "ip",
+                &format!("hackinfra_nat_{}", self.idx),
+            ])
+            .output();
         if let Some(path) = self.sandbox.cgroup.strip_prefix("enforced:") {
             jail::cleanup_cgroup(path);
         }
@@ -556,6 +565,48 @@ fn apply_allowlist(pid: u32, tap: &str, target: &Target) -> Result<()> {
         host = target.host,
     );
     nsenter_stdin(pid, &["nft", "-f", "-"], &rules)
+}
+
+fn setup_host_nat(idx: u32) -> Result<()> {
+    // Allow the guest subnet to reach external targets through the host
+    // network namespace. The VM-side nftables still limits destinations.
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1\n").context("enable host IPv4 forwarding")?;
+    let _ = Command::new("nft")
+        .args(["delete", "table", "ip", &format!("hackinfra_nat_{idx}")])
+        .output();
+    let rules = format!(
+        "table ip hackinfra_nat_{idx} {{\n\
+         chain postrouting {{\n\
+           type nat hook postrouting priority srcnat; policy accept;\n\
+           ip saddr 172.16.{idx}.0/30 masquerade\n\
+         }}\n\
+         }}\n"
+    );
+    nft_host(&rules).with_context(|| format!("install NAT for VM {idx}"))
+}
+
+fn nft_host(script: &str) -> Result<()> {
+    use std::io::Write;
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn nft for host NAT")?;
+    child
+        .stdin
+        .as_mut()
+        .context("nft stdin")?
+        .write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "nft host rule failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn ip(args: &[&str]) -> Result<()> {
