@@ -343,6 +343,198 @@ static void run_task(const char *id, char *out, size_t out_len) {
     snprintf(out, out_len, "task-ok files=4 bytes=%zu", total);
 }
 
+static int connect_target(const char *ip, int port) {
+    struct sockaddr_in target;
+    memset(&target, 0, sizeof(target));
+    target.sin_family = AF_INET;
+    target.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &target.sin_addr) != 1) {
+        return -1;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&target, sizeof(target));
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = {.fd = fd, .events = POLLOUT, .revents = 0};
+        if (poll(&pfd, 1, 800) <= 0) {
+            close(fd);
+            return -1;
+        }
+        int err = 0;
+        socklen_t err_len = sizeof(err);
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len);
+        if (err != 0) {
+            close(fd);
+            return -1;
+        }
+    } else if (rc != 0) {
+        close(fd);
+        return -1;
+    }
+    fcntl(fd, F_SETFL, flags);
+    return fd;
+}
+
+static int http_marker_probe(const char *ip, int port, const char *path, const char *marker) {
+    int fd = connect_target(ip, port);
+    if (fd < 0) {
+        return 0;
+    }
+    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    char request[512];
+    int len = snprintf(request, sizeof(request),
+                       "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                       path, ip);
+    if (len <= 0 || write(fd, request, (size_t)len) != len) {
+        close(fd);
+        return 0;
+    }
+
+    char response[8192];
+    size_t used = 0;
+    int found = 0;
+    for (;;) {
+        if (used + 1 >= sizeof(response)) {
+            break;
+        }
+        ssize_t n = read(fd, response + used, sizeof(response) - used - 1);
+        if (n <= 0) {
+            break;
+        }
+        used += (size_t)n;
+        response[used] = '\0';
+        if (strstr(response, marker) != NULL) {
+            found = 1;
+            break;
+        }
+    }
+    close(fd);
+    return found;
+}
+
+static void json_escape(const char *input, char *out, size_t out_len) {
+    size_t used = 0;
+    for (size_t i = 0; input[i] != '\0' && used + 2 < out_len; i++) {
+        unsigned char c = (unsigned char)input[i];
+        if (c == '"' || c == '\\') {
+            out[used++] = '\\';
+            out[used++] = (char)c;
+        } else if (c < 0x20) {
+            if (used + 6 >= out_len) {
+                break;
+            }
+            int n = snprintf(out + used, out_len - used, "\\u%04x", c);
+            if (n <= 0) {
+                break;
+            }
+            used += (size_t)n;
+        } else {
+            out[used++] = (char)c;
+        }
+    }
+    out[used] = '\0';
+}
+
+static void run_scan(const char *id, const char *host, const char *ports, char *out, size_t out_len) {
+    if (!safe_id(id)) {
+        snprintf(out, out_len, "error:bad-id");
+        return;
+    }
+    struct in_addr parsed;
+    if (inet_pton(AF_INET, host, &parsed) != 1) {
+        snprintf(out, out_len, "error:bad-host");
+        return;
+    }
+    if (mount_evidence(out, out_len) != 0) {
+        return;
+    }
+
+    char ports_copy[256];
+    snprintf(ports_copy, sizeof(ports_copy), "%s", ports);
+    char findings[8192];
+    size_t findings_len = 0;
+    findings_len += (size_t)snprintf(findings + findings_len, sizeof(findings) - findings_len, "[");
+    int count = 0;
+    int first = 1;
+
+    char *save = NULL;
+    for (char *token = strtok_r(ports_copy, ",", &save); token != NULL;
+         token = strtok_r(NULL, ",", &save)) {
+        int port = atoi(token);
+        if (port <= 0 || port > 65535) {
+            continue;
+        }
+        int vulnerable = http_marker_probe(host, port, "/admin", "HACKINFRA_VULN");
+        if (!vulnerable) {
+            vulnerable = http_marker_probe(host, port, "/", "HACKINFRA_VULN");
+        }
+        if (!vulnerable || count >= 8) {
+            continue;
+        }
+        char title[256];
+        snprintf(title, sizeof(title), "Admin sin autenticacion en %s:%d", host, port);
+        char escaped[512];
+        json_escape(title, escaped, sizeof(escaped));
+        int n = snprintf(
+            findings + findings_len, sizeof(findings) - findings_len,
+            "%s{\"fingerprint\":\"admin-unauthenticated-%d\","
+            "\"title\":\"%s\",\"severity\":\"high\",\"cwe\":\"CWE-287\","
+            "\"cve\":null,\"port\":%d,\"file_path\":null,"
+            "\"impact\":\"Acceso no autenticado a /admin\","
+            "\"fix_note\":\"Exigir sesion y autorizacion\","
+            "\"validation\":{\"status\":\"not_run\",\"checks\":[]},"
+            "\"evidence\":\"marker=HACKINFRA_VULN path=/admin\"}",
+            first ? "" : ",", port, escaped, port);
+        if (n <= 0 || (size_t)n >= sizeof(findings) - findings_len) {
+            break;
+        }
+        findings_len += (size_t)n;
+        first = 0;
+        count++;
+    }
+    findings_len += (size_t)snprintf(findings + findings_len, sizeof(findings) - findings_len, "]");
+
+    char report[1024];
+    int report_len = snprintf(
+        report, sizeof(report),
+        "{\n"
+        "  \"kind\": \"scan\",\n"
+        "  \"job_id\": \"%s\",\n"
+        "  \"host\": \"%s\",\n"
+        "  \"ports\": \"%s\",\n"
+        "  \"findings\": %d,\n"
+        "  \"simulated\": false\n"
+        "}\n",
+        id, host, ports, count);
+
+    char transcript[512];
+    int transcript_len = snprintf(
+        transcript, sizeof(transcript),
+        "scan=%s\nhost=%s\nports=%s\nfindings=%d\nresult=ok\n",
+        id, host, ports, count);
+
+    size_t total = 0;
+    if (report_len <= 0 || transcript_len <= 0 ||
+        write_file(EVIDENCE_MNT, "findings.json", findings, findings_len, 0644) != 0 ||
+        write_file(EVIDENCE_MNT, "report.json", report, (size_t)report_len, 0644) != 0 ||
+        write_file(EVIDENCE_MNT, "scan.log", transcript, (size_t)transcript_len, 0644) != 0) {
+        snprintf(out, out_len, "error:evidence-write:%s", strerror(errno));
+        return;
+    }
+    total = findings_len + (size_t)report_len + (size_t)transcript_len;
+    if (unmount_evidence(out, out_len) != 0) {
+        return;
+    }
+    snprintf(out, out_len, "scan-ok findings=%d bytes=%zu", count, total);
+}
+
 static void handle_command(int fd, const char *line) {
     char out[LINE_MAX_LEN];
 
@@ -360,6 +552,15 @@ static void handle_command(int fd, const char *line) {
         vsock_infer(line + 6, out, sizeof(out));
     } else if (strncmp(line, "task ", 5) == 0) {
         run_task(line + 5, out, sizeof(out));
+    } else if (strncmp(line, "scan ", 5) == 0) {
+        char id[64] = {0};
+        char host[64] = {0};
+        char ports[256] = {0};
+        if (sscanf(line + 5, "%63s %63s %255s", id, host, ports) == 3) {
+            run_scan(id, host, ports, out, sizeof(out));
+        } else {
+            snprintf(out, sizeof(out), "error:usage");
+        }
     } else if (strcmp(line, "poweroff") == 0) {
         snprintf(out, sizeof(out), "bye");
         write(fd, out, strlen(out));

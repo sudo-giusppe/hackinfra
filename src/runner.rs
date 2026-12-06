@@ -785,6 +785,190 @@ async fn run_scan(
     lease: &LeaseResponse,
     control: &ControlState,
 ) -> Result<()> {
+    let scan = lease.job.scan.as_ref().context("scan scope is missing")?;
+    if let ScanScope::Network { host, ports } = &scan.scope {
+        let criticality = lease
+            .job
+            .target
+            .as_ref()
+            .map(|target| target.criticality.clone())
+            .unwrap_or_else(|| "high".into());
+        let target = Target {
+            host: *host,
+            ports: ports.clone(),
+            criticality,
+            authorization_ref: scan.authorization_ref.clone(),
+        };
+        return run_network_scan(cfg, client, lease, control, &target).await;
+    }
+    run_simulated_scan(cfg, client, lease, control).await
+}
+
+async fn run_network_scan(
+    cfg: &RunnerConfig,
+    client: &Client,
+    lease: &LeaseResponse,
+    control: &ControlState,
+    target: &Target,
+) -> Result<()> {
+    let job = &lease.job;
+    let active = ActiveLease {
+        lease_id: lease.lease_id,
+        epoch: lease.epoch,
+    };
+    check_cancel(control)?;
+    let evidence_dir = cfg.base.evidence.join(&job.tenant_id).join(&job.id);
+    let _ = fs::remove_dir_all(&evidence_dir);
+    fs::create_dir_all(&evidence_dir)?;
+    let image = evidence_dir.join("evidence.img");
+    evidence::create_image(&image)?;
+    let mut events = Vec::new();
+
+    let mut vm = Vm::boot(&cfg.base, &job.id, target, Some(&image)).await?;
+    let boot = vm.wait_ready(Duration::from_secs(15)).await?;
+    record(&mut events, "ping", "pong");
+    client
+        .state(&active, "RUNNING", "network scan started")
+        .await?;
+
+    let target_reply = vm.egress(&target.host.to_string(), target.ports[0]).await?;
+    record(
+        &mut events,
+        &format!("egress {} {}", target.host, target.ports[0]),
+        &target_reply,
+    );
+    let internet_reply = vm.egress("1.1.1.1", 443).await?;
+    record(&mut events, "egress 1.1.1.1 443", &internet_reply);
+    let egress_blocked = internet_reply.starts_with("blocked");
+    let metadata_reply = vm.egress("169.254.169.254", 80).await?;
+    record(&mut events, "egress 169.254.169.254 80", &metadata_reply);
+    let metadata_blocked = metadata_reply.starts_with("blocked");
+    if !egress_blocked {
+        bail!("egress invariant violated: guest reached the internet");
+    }
+    if !metadata_blocked {
+        bail!("allowlist invariant violated: guest reached metadata service");
+    }
+    if target_reply.starts_with("blocked") {
+        bail!("target is unreachable from the scan microVM: {target_reply}");
+    }
+
+    let scan_reply = vm
+        .scan(&job.id, &target.host.to_string(), &target.ports)
+        .await?;
+    record(&mut events, &format!("scan {}", job.id), &scan_reply);
+    if !scan_reply.starts_with("scan-ok") {
+        bail!("guest scan failed: {scan_reply}");
+    }
+
+    client
+        .state(&active, "COLLECTING", "collecting scan evidence")
+        .await?;
+    let mut sandbox = vm.sandbox();
+    sandbox.jail_root = format!("jail/{}", job.id);
+    vm.shutdown();
+
+    let evidence_image_sha256 = evidence::sha256_file(&image)?;
+    let artifacts = evidence::extract(&image, &evidence_dir.join("artifacts"))?;
+    let findings = read_findings(&evidence_dir.join("artifacts/findings.json"));
+    let report = read_report(&evidence_dir.join("artifacts/report.json"));
+    let control_log_sha256 = evidence::write_control_log(&evidence_dir, &events)?;
+    let (rootfs_sha256, init_sha256) = rootfs_hashes(&cfg.base.rootfs);
+    let allowed = target
+        .ports
+        .iter()
+        .map(|port| format!("{}:{port}", target.host))
+        .collect();
+    let blocked = vec!["1.1.1.1:443".to_string(), "169.254.169.254:80".to_string()];
+    let egress = EgressSummary {
+        allowed: target
+            .ports
+            .iter()
+            .map(|port| format!("{}:{port}", target.host))
+            .collect(),
+        blocked: vec![
+            EgressBlock {
+                target: "1.1.1.1:443".into(),
+                count: 1,
+                source: "probe".into(),
+            },
+            EgressBlock {
+                target: "169.254.169.254:80".into(),
+                count: 1,
+                source: "probe".into(),
+            },
+        ],
+    };
+    let manifest = Manifest {
+        investigation_id: job.id.clone(),
+        tenant_id: job.tenant_id.clone(),
+        target: serde_json::to_value(target)?,
+        finding: None,
+        network_policy: NetworkPolicy {
+            default_action: "drop".into(),
+            allowed,
+            blocked,
+        },
+        started_at_ms: now_ms(),
+        ended_at_ms: now_ms(),
+        boot_ms: boot.as_millis() as u64,
+        rootfs_sha256,
+        init_sha256,
+        evidence_image_sha256: evidence_image_sha256.clone(),
+        control_log_sha256,
+        tokens: TokenSummary {
+            used: 0,
+            budget: job.budget.max_tokens,
+            calls: 0,
+            exhausted: false,
+            provider: None,
+        },
+        artifacts: artifacts.clone(),
+        report: report.clone(),
+        sandbox: sandbox.clone(),
+    };
+    let (_, manifest_sha256) = evidence::write_manifest(&evidence_dir, &manifest)?;
+    let mut result = JobResult {
+        boot_ms: boot.as_millis() as u64,
+        reachable: target_reply == "open",
+        target_reply: target_reply.clone(),
+        egress_blocked,
+        blocked_port: true,
+        blocked_port_probed: 0,
+        metadata_blocked,
+        tokens_used: 0,
+        inference_calls: 0,
+        budget_exhausted: false,
+        inference_provider: None,
+        task_reply: scan_reply,
+        report,
+        evidence_manifest: None,
+        evidence_manifest_sha256: Some(manifest_sha256.clone()),
+        evidence_image_sha256: Some(evidence_image_sha256),
+        evidence_artifacts: artifacts,
+        sandbox,
+        egress: Some(egress),
+        provider_switches: Vec::new(),
+        findings,
+    };
+    upload_and_complete(
+        client,
+        &active,
+        &evidence_dir,
+        &manifest_sha256,
+        &mut result,
+    )
+    .await?;
+    let _ = fs::remove_dir_all(&evidence_dir);
+    Ok(())
+}
+
+async fn run_simulated_scan(
+    cfg: &RunnerConfig,
+    client: &Client,
+    lease: &LeaseResponse,
+    control: &ControlState,
+) -> Result<()> {
     let job = &lease.job;
     let active = ActiveLease {
         lease_id: lease.lease_id,
@@ -1092,6 +1276,16 @@ fn summarize_inference(value: &Value) -> String {
 fn read_report(path: &Path) -> Option<Value> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn read_findings(path: &Path) -> Vec<Value> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default()
 }
 
 fn rootfs_hashes(rootfs: &Path) -> (Option<String>, Option<String>) {
