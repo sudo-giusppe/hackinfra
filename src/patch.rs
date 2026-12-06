@@ -66,6 +66,7 @@ async fn generate_inner(
     let check = Command::new("git")
         .args([
             "apply",
+            "--recount",
             "--check",
             patch_path.to_str().unwrap_or("candidate.patch"),
         ])
