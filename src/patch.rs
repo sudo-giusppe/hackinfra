@@ -54,35 +54,198 @@ async fn generate_inner(
     if files.is_empty() {
         return Ok(None);
     }
+    git_base(&root)?;
     let prompt = code_prompt(job, finding, &root, &files);
     let (content, _tokens, _provider) =
         inference::complete_provider(providers, &prompt, 2048).await?;
-    let Some(diff) = extract_diff(&content) else {
-        eprintln!("patch: model did not return a diff");
+    let mut applied = false;
+    if let Some(edits) = parse_edits(&content) {
+        if apply_edits(&root, &edits) {
+            applied = true;
+        }
+    }
+    if !applied {
+        // Fallback for models that ignore the JSON contract and return a diff.
+        if let Some(diff) = extract_diff(&content) {
+            let diff = sanitize_diff(&diff);
+            let patch_path = work.join("candidate.patch");
+            fs::write(&patch_path, &diff)?;
+            let check = Command::new("git")
+                .args([
+                    "apply",
+                    "--recount",
+                    "--check",
+                    patch_path.to_str().unwrap_or("candidate.patch"),
+                ])
+                .current_dir(&root)
+                .output()?;
+            if check.status.success() {
+                let apply = Command::new("git")
+                    .args([
+                        "apply",
+                        "--recount",
+                        patch_path.to_str().unwrap_or("candidate.patch"),
+                    ])
+                    .current_dir(&root)
+                    .output()?;
+                if apply.status.success() {
+                    applied = true;
+                }
+            }
+            if !applied {
+                eprintln!(
+                    "patch: candidate does not apply: {}",
+                    String::from_utf8_lossy(&check.stderr).trim()
+                );
+            }
+        }
+    }
+    if !applied {
         return Ok(None);
-    };
-    let patch_path = work.join("candidate.patch");
-    fs::write(&patch_path, &diff)?;
-    let check = Command::new("git")
-        .args([
-            "apply",
-            "--recount",
-            "--check",
-            patch_path.to_str().unwrap_or("candidate.patch"),
-        ])
+    }
+    let add = Command::new("git")
+        .args(["add", "-A"])
         .current_dir(&root)
         .output()?;
-    if !check.status.success() {
-        eprintln!(
-            "patch: candidate does not apply: {}",
-            String::from_utf8_lossy(&check.stderr).trim()
-        );
+    if !add.status.success() {
+        return Ok(None);
+    }
+    let diff = Command::new("git")
+        .args(["diff", "--cached", "--binary"])
+        .current_dir(&root)
+        .output()?;
+    if !diff.status.success() {
+        return Ok(None);
+    }
+    let diff = String::from_utf8_lossy(&diff.stdout).to_string();
+    if diff.trim().is_empty() {
         return Ok(None);
     }
     let artifacts = evidence_dir.join("artifacts");
     fs::create_dir_all(&artifacts)?;
     fs::write(artifacts.join("patch.diff"), &diff)?;
     Ok(Some(diff))
+}
+
+fn git_base(root: &Path) -> Result<()> {
+    let run = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "HackInfra")
+            .env("GIT_AUTHOR_EMAIL", "hackinfra@localhost")
+            .env("GIT_COMMITTER_NAME", "HackInfra")
+            .env("GIT_COMMITTER_EMAIL", "hackinfra@localhost")
+            .output()
+    };
+    let _ = run(&["init", "-q"]);
+    let add = run(&["add", "-A"])?;
+    if !add.status.success() {
+        anyhow::bail!("git add base failed");
+    }
+    let commit = run(&["commit", "-q", "-m", "hackinfra base"])?;
+    if !commit.status.success() {
+        anyhow::bail!("git commit base failed");
+    }
+    Ok(())
+}
+
+fn parse_edits(content: &str) -> Option<Vec<serde_json::Value>> {
+    let start = content.find('{')?;
+    let end = content.rfind('}')?;
+    let value: serde_json::Value = serde_json::from_str(&content[start..=end]).ok()?;
+    if let Some(files) = value.get("files").and_then(|v| v.as_array()) {
+        let mut edits = Vec::new();
+        for file in files {
+            let path = file.get("path")?.as_str()?.to_string();
+            if let Some(items) = file.get("edits").and_then(|v| v.as_array()) {
+                for item in items {
+                    let mut item = item.clone();
+                    item["path"] = serde_json::Value::String(path.clone());
+                    edits.push(item);
+                }
+            }
+            if let Some(content) = file.get("content").and_then(|v| v.as_str()) {
+                edits.push(serde_json::json!({"path": path, "content": content}));
+            }
+        }
+        if !edits.is_empty() {
+            return Some(edits);
+        }
+    }
+    if let Some(edits) = value.get("edits").and_then(|v| v.as_array()) {
+        if !edits.is_empty() {
+            return Some(edits.clone());
+        }
+    }
+    None
+}
+
+fn apply_edits(root: &Path, edits: &[serde_json::Value]) -> bool {
+    let mut changed = false;
+    for edit in edits {
+        let Some(path) = edit.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if path.starts_with('/') || path.contains("..") {
+            continue;
+        }
+        let file = root.join(path);
+        if let Some(content) = edit.get("content").and_then(|v| v.as_str()) {
+            if fs::write(&file, content).is_ok() {
+                changed = true;
+            }
+            continue;
+        }
+        let (Some(find), Some(replace)) = (
+            edit.get("find").and_then(|v| v.as_str()),
+            edit.get("replace").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        if find.is_empty() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&file) else {
+            eprintln!("patch: edit file not found: {path}");
+            continue;
+        };
+        if !text.contains(find) {
+            eprintln!("patch: edit find not found in {path}");
+            continue;
+        }
+        let updated = text.replacen(find, replace, 1);
+        if fs::write(&file, updated).is_ok() {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn sanitize_diff(diff: &str) -> String {
+    let mut out = String::new();
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("@@") {
+            in_hunk = true;
+            out.push_str(line);
+        } else if line.starts_with("diff --git")
+            || line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("new file")
+            || line.starts_with("deleted file")
+        {
+            in_hunk = false;
+            out.push_str(line);
+        } else if in_hunk && line.is_empty() {
+            out.push(' ');
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn first_dir(root: &Path) -> Option<PathBuf> {
@@ -209,10 +372,11 @@ fn code_prompt(_job: &Job, finding: &Finding, root: &Path, files: &[PathBuf]) ->
         }
     }
     format!(
-        "Eres un ingeniero de seguridad. Genera un parche real para el repositorio.\n\
-         Devuelve SOLO un unified diff de git, aplicable con `git apply`.\n\
-         No expliques, no uses markdown, no inventes archivos.\n\
-         Cambia lo minimo necesario y mantén el estilo del proyecto.\n\n\
+        "Eres un ingeniero de seguridad. Propón un parche real y mínimo.\n\
+         Devuelve SOLO JSON válido, sin markdown ni explicaciones:\n\
+         {{\"files\":[{{\"path\":\"ruta/relativa\",\"edits\":[{{\"find\":\"texto exacto existente\",\"replace\":\"texto nuevo\"}}]}}]}}\n\
+         Usa rutas y fragmentos exactos del código. Si necesitas reemplazar el archivo completo usa content.\n\
+         No inventes archivos ni rutas.\n\n\
          Hallazgo: {}\nSeveridad: {}\nCWE: {}\nImpacto: {}\nFix esperado: {}\n\n\
          Codigo relevante:\n{}\n",
         finding.title.as_deref().unwrap_or("hallazgo"),
@@ -241,4 +405,44 @@ fn extract_diff(content: &str) -> Option<String> {
 #[allow(dead_code)]
 fn _kind(kind: JobKind) -> bool {
     matches!(kind, JobKind::Investigation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_edits() {
+        let text = r#"```json
+        {"files":[{"path":"src/app.ts","edits":[{"find":"return x;","replace":"return y;"}]}]}
+        ```"#;
+        let edits = parse_edits(text).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0]["path"], "src/app.ts");
+    }
+
+    #[test]
+    fn applies_edits_to_temp_file() {
+        let dir = std::env::temp_dir().join(format!("hackinfra-edit-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/app.ts"), "return x;").unwrap();
+        let edits = vec![serde_json::json!({
+            "path": "src/app.ts",
+            "find": "return x;",
+            "replace": "return y;"
+        })];
+        assert!(apply_edits(&dir, &edits));
+        assert_eq!(
+            fs::read_to_string(dir.join("src/app.ts")).unwrap(),
+            "return y;"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repairs_blank_context_lines() {
+        let diff = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1,3 +1,3 @@\n line1\n\n-line3\n+line3x\n";
+        let fixed = sanitize_diff(diff);
+        assert!(fixed.contains("\n \n"));
+    }
 }
