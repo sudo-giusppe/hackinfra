@@ -52,6 +52,9 @@ cargo rustc --release --bin agent -- \
   --remap-path-prefix "$ROOT=." >/dev/null
 cp "$ROOT/target/release/agent" "$ART/agent"
 touch -d "@$SOURCE_DATE_EPOCH" "$ART/agent"
+cp "$ROOT/corpus.json" "$ART/corpus.json"
+cp "$ROOT/guest/corpus.json" "$ART/corpus-basic.json"
+touch -d "@$SOURCE_DATE_EPOCH" "$ART/corpus.json" "$ART/corpus-basic.json"
 
 rm -f "$ART/rootfs.ext4"
 E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" mke2fs -q -F -t ext4 \
@@ -74,6 +77,10 @@ write $ART/init /init
 set_inode_field /init mode 0100755
 write $ART/agent /agent
 set_inode_field /agent mode 0100755
+write $ART/corpus.json /corpus.json
+set_inode_field /corpus.json mode 0100644
+write $ART/corpus-basic.json /corpus-basic.json
+set_inode_field /corpus-basic.json mode 0100644
 EOF
 E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" debugfs -w -f "$DEBUGFS_CMDS" "$ART/rootfs.ext4" >/dev/null 2>&1
 rm -f "$DEBUGFS_CMDS"
@@ -81,6 +88,8 @@ rm -f "$DEBUGFS_CMDS"
 ROOTFS_SHA="$(sha256sum "$ART/rootfs.ext4" | cut -d' ' -f1)"
 INIT_SHA="$(sha256sum "$ART/init" | cut -d' ' -f1)"
 AGENT_SHA="$(sha256sum "$ART/agent" | cut -d' ' -f1)"
+CORPUS_SHA="$(sha256sum "$ART/corpus.json" | cut -d' ' -f1)"
+CORPUS_BASIC_SHA="$(sha256sum "$ART/corpus-basic.json" | cut -d' ' -f1)"
 KERNEL_SHA="$(sha256sum "$ART/vmlinux-6.1.188" 2>/dev/null | cut -d' ' -f1 || true)"
 FC_SHA="$(sha256sum "$ART/release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64" 2>/dev/null | cut -d' ' -f1 || true)"
 MKE2FS_VERSION="$(mke2fs -V 2>&1 | sed -n '1s/.*mke2fs //p')"
@@ -90,6 +99,8 @@ cat > "$ART/rootfs.manifest.json" <<EOF
   "rootfs_sha256": "$ROOTFS_SHA",
   "init_sha256": "$INIT_SHA",
   "agent_sha256": "$AGENT_SHA",
+  "corpus_sha256": "$CORPUS_SHA",
+  "corpus_basic_sha256": "$CORPUS_BASIC_SHA",
   "kernel_sha256": "$KERNEL_SHA",
   "firecracker_sha256": "$FC_SHA",
   "source_date_epoch": $SOURCE_DATE_EPOCH,

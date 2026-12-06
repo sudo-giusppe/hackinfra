@@ -52,6 +52,159 @@ struct Finding {
     fix_note: String,
     evidence: String,
     validated: bool,
+    context_request: Option<Value>,
+}
+
+struct CorpusEntry {
+    tags: Value,
+    guidance: String,
+    probe_paths: Vec<String>,
+}
+
+impl CorpusEntry {
+    fn matches(&self, selected: &HashSet<String>) -> bool {
+        self.tags
+            .as_array()
+            .map(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .any(|tag| selected.contains(tag))
+            })
+            .unwrap_or(false)
+    }
+}
+
+fn load_corpus() -> Vec<CorpusEntry> {
+    let paths: Vec<String> = match std::env::var("AGENT_CORPUS") {
+        Ok(path) => vec![path],
+        Err(_) => vec!["/corpus.json".into(), "/corpus-basic.json".into()],
+    };
+    let mut entries = Vec::new();
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(array) = value.as_array() {
+            for entry in array {
+                if let Some(entry) = corpus_entry_from_array(entry) {
+                    entries.push(entry);
+                }
+            }
+        } else if let Some(array) = value.get("entries").and_then(Value::as_array) {
+            for entry in array {
+                if let Some(entry) = corpus_entry_from_object(entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn corpus_entry_from_object(entry: &Value) -> Option<CorpusEntry> {
+    Some(CorpusEntry {
+        tags: entry.get("tags")?.clone(),
+        guidance: entry.get("guidance")?.as_str()?.to_string(),
+        probe_paths: entry
+            .get("probe_paths")
+            .and_then(Value::as_array)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+fn corpus_entry_from_array(entry: &Value) -> Option<CorpusEntry> {
+    let category = entry.get("category")?.as_str()?;
+    let title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+    let summary = entry.get("summary").and_then(Value::as_str).unwrap_or("");
+    let prec = entry
+        .get("preconditions")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let guidance = format!("{title}. {summary} {prec}")
+        .chars()
+        .take(700)
+        .collect::<String>();
+    let mut probe_paths = Vec::new();
+    if let Some(probes) = entry
+        .get("detection")
+        .and_then(|value| value.get("probes"))
+        .and_then(Value::as_array)
+    {
+        for probe in probes {
+            let Some(path) = probe.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if path.starts_with('/')
+                && !path.contains('{')
+                && !path.contains('?')
+                && !probe_paths.contains(&path.to_string())
+            {
+                probe_paths.push(path.to_string());
+            }
+            if probe_paths.len() >= 4 {
+                break;
+            }
+        }
+    }
+    Some(CorpusEntry {
+        tags: json!([category]),
+        guidance,
+        probe_paths,
+    })
+}
+
+fn normalize_context(value: Option<&Value>) -> Option<Value> {
+    let value = value?;
+    let message = value.get("message")?.as_str()?.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let fields = value
+        .get("fields")
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .take(12)
+                .filter_map(|field| {
+                    let key = field.get("key")?.as_str()?;
+                    if key.is_empty()
+                        || key.len() > 64
+                        || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        return None;
+                    }
+                    Some(json!({
+                        "key": key,
+                        "label": field.get("label").and_then(Value::as_str).unwrap_or(key),
+                        "kind": if field.get("kind").and_then(Value::as_str) == Some("secret") { "secret" } else { "text" },
+                        "required": field.get("required").and_then(Value::as_bool).unwrap_or(false),
+                        "placeholder": field.get("placeholder").and_then(Value::as_str),
+                        "multiline": field.get("multiline").and_then(Value::as_bool).unwrap_or(false),
+                    }))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(json!({ "message": message, "fields": fields }))
 }
 
 fn main() {
@@ -89,6 +242,31 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut transcript = Vec::new();
     let mut hsts_seen: HashSet<u16> = HashSet::new();
+    let corpus = load_corpus();
+    let mut login_form = false;
+    let mut admin_protected: Option<(u16, String)> = None;
+    let mut corpus_tags: HashSet<String> = HashSet::new();
+    corpus_tags.insert("headers".into());
+    corpus_tags.insert("api".into());
+    corpus_tags.insert("web".into());
+    corpus_tags.insert("secrets".into());
+    corpus_tags.insert("infra".into());
+    if ports.iter().any(|port| *port == 443 || *port == 8443) {
+        corpus_tags.insert("tls".into());
+    }
+    for path in ["/api", "/login", "/admin"] {
+        if let Some(entry) = corpus
+            .iter()
+            .find(|entry| entry.probe_paths.contains(&path.to_string()))
+        {
+            let tags = entry.tags.as_array().cloned().unwrap_or_default();
+            for tag in tags {
+                if let Some(tag) = tag.as_str() {
+                    corpus_tags.insert(tag.to_string());
+                }
+            }
+        }
+    }
 
     for &port in ports {
         let scheme = if port == 443 || port == 8443 {
@@ -119,6 +297,15 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
         ] {
             queue.push_back(path.to_string());
         }
+        for entry in &corpus {
+            if entry.matches(&corpus_tags) {
+                for path in &entry.probe_paths {
+                    if !seen.contains(path) {
+                        queue.push_back(path.clone());
+                    }
+                }
+            }
+        }
         while let Some(path) = queue.pop_front() {
             if pages.len() >= MAX_PAGES || !seen.insert(path.clone()) {
                 continue;
@@ -132,6 +319,13 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
                 }
             };
             transcript.push(format!("GET {url} status={}", result.status));
+            let lower = result.body.to_ascii_lowercase();
+            if lower.contains("type=\"password\"") || lower.contains("type=password") {
+                login_form = true;
+            }
+            if matches!(result.status, 401 | 403) && path.starts_with("/admin") {
+                admin_protected = Some((port, path.clone()));
+            }
             let content_type = result
                 .headers
                 .get("content-type")
@@ -171,6 +365,7 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
                         .into(),
                     evidence: format!("GET {url} -> 200"),
                     validated: true,
+                    context_request: None,
                 });
             }
             if result.status == 200 && is_sensitive_file(&path) {
@@ -186,6 +381,7 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
                     fix_note: "Bloquear el archivo en el servidor web".into(),
                     evidence: format!("GET {url} -> 200; {} bytes", result.body.len()),
                     validated: true,
+                    context_request: None,
                 });
             }
             if scheme == "https"
@@ -205,12 +401,41 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
                         .into(),
                     evidence: format!("GET {url}: header Strict-Transport-Security ausente"),
                     validated: true,
+                    context_request: None,
                 });
             }
         }
     }
 
-    if let Ok(content) = infer(&inventory_prompt(&display_host, &pages)) {
+    if let (true, Some((port, path))) = (login_form, admin_protected.clone()) {
+        findings.push(Finding {
+            fingerprint: format!("admin-auth-required-{port}"),
+            title: format!("Acceso administrativo sin validar en {display_host}:{port}{path}"),
+            severity: "low".into(),
+            cwe: Some("CWE-287".into()),
+            port,
+            path: path.clone(),
+            impact: "El panel pide autenticacion; falta una cuenta para confirmar si un usuario comun accede a datos de otros clientes".into(),
+            fix_note: "Verificar autorizacion por rol y principio de menor privilegio".into(),
+            evidence: format!("GET {display_host}:{port}{path}; login form presente; requiere cuenta de prueba"),
+            validated: false,
+            context_request: Some(json!({
+                "message": "Encontre un panel administrativo protegido y un formulario de login. Necesito una cuenta de prueba para verificar si un usuario comun puede acceder a datos que no le corresponden.",
+                "fields": [
+                    {"key": "username", "label": "Usuario de prueba", "kind": "text", "required": true, "placeholder": "qa@empresa.test"},
+                    {"key": "password", "label": "Contrasena", "kind": "secret", "required": true},
+                    {"key": "notes", "label": "Notas para el agente", "kind": "text", "required": false, "multiline": true}
+                ]
+            })),
+        });
+    }
+
+    if let Ok(content) = infer(&inventory_prompt(
+        &display_host,
+        &pages,
+        &corpus,
+        &corpus_tags,
+    )) {
         transcript.push(format!("infer bytes={}", content.len()));
         if let Some(values) = parse_llm_findings(&content) {
             // The model only sees the inventory, so its suggestions stay
@@ -258,6 +483,7 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
                         path, page.status
                     ),
                     validated: false,
+                    context_request: normalize_context(value.get("context_request")),
                 });
             }
         }
@@ -283,6 +509,7 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
                     "status": if f.validated { "confirmed" } else { "needs_review" },
                     "checks": [{"name": "http_probe", "status": if f.validated { "passed" } else { "pending" }, "evidence": f.evidence}]
                 },
+                "context_request": f.context_request,
                 "evidence": f.evidence,
             })
         })
@@ -293,6 +520,7 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
         "agent": true,
         "endpoints": pages.len(),
         "findings": findings_value.len(),
+        "corpus": corpus_tags.iter().cloned().collect::<Vec<_>>(),
         "simulated": false,
     });
     let evidence = std::env::var("AGENT_EVIDENCE").unwrap_or_else(|_| "/evidence".into());
@@ -386,7 +614,12 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
-fn inventory_prompt(host: &str, pages: &[Page]) -> String {
+fn inventory_prompt(
+    host: &str,
+    pages: &[Page],
+    corpus: &[CorpusEntry],
+    tags: &HashSet<String>,
+) -> String {
     let inventory = pages
         .iter()
         .take(40)
@@ -398,9 +631,18 @@ fn inventory_prompt(host: &str, pages: &[Page]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
+    let guidance = corpus
+        .iter()
+        .filter(|entry| entry.matches(tags))
+        .take(6)
+        .map(|entry| entry.guidance.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "Eres un analista de seguridad web. Target: {host}. Inventario: [{inventory}]. \
-         Devuelve SOLO JSON: {{\"findings\":[{{\"title\":\"...\",\"severity\":\"critical|high|medium|low\",\"cwe\":\"CWE-...\",\"port\":443,\"path\":\"/...\",\"impact\":\"...\",\"fix_note\":\"...\"}}]}}. \
+         Guias relevantes: {guidance} \
+         Devuelve SOLO JSON: {{\"findings\":[{{\"title\":\"...\",\"severity\":\"critical|high|medium|low\",\"cwe\":\"CWE-...\",\"port\":443,\"path\":\"/...\",\"impact\":\"...\",\"fix_note\":\"...\",\"context_request\":null}}]}}. \
+         Usa context_request solo si necesitas credenciales o datos del operador: {{\"message\":\"...\",\"fields\":[{{\"key\":\"username\",\"label\":\"Usuario\",\"kind\":\"text\",\"required\":true}},{{\"key\":\"password\",\"label\":\"Contrasena\",\"kind\":\"secret\",\"required\":true}}]}}. \
          No inventes rutas fuera del inventario. Máximo 5 findings."
     )
 }

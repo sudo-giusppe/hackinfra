@@ -14,6 +14,7 @@ pub enum JobState {
     Provisioning,
     Running,
     Paused,
+    WaitingContext,
     Collecting,
     Destroyed,
     Failed,
@@ -29,6 +30,7 @@ impl JobState {
             Self::Provisioning => "PROVISIONING",
             Self::Running => "RUNNING",
             Self::Paused => "PAUSED",
+            Self::WaitingContext => "WAITING_CONTEXT",
             Self::Collecting => "COLLECTING",
             Self::Destroyed => "DESTROYED",
             Self::Failed => "FAILED",
@@ -144,6 +146,18 @@ pub struct Finding {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobContext {
+    pub request_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub at_ms: u64,
     pub state: JobState,
@@ -199,6 +213,8 @@ pub struct Job {
     pub target: Option<Target>,
     pub budget: Budget,
     pub finding: Option<Finding>,
+    #[serde(default)]
+    pub context: Option<JobContext>,
     pub callback_url: Option<String>,
     pub kind: JobKind,
     pub scan: Option<ScanSpec>,

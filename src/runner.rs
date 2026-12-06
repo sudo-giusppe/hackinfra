@@ -331,6 +331,37 @@ impl Client {
         Ok(())
     }
 
+    async fn context_request(
+        &self,
+        lease: &ActiveLease,
+        message: &str,
+        fields: Value,
+    ) -> Result<()> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/internal/v1/leases/{}/context-request",
+                self.base, lease.lease_id
+            ))
+            .header("x-runner-token", &self.token)
+            .json(&json!({
+                "runner_id": self.runner_id,
+                "epoch": lease.epoch,
+                "message": message,
+                "fields": fields,
+            }))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            bail!(
+                "context request returned {}: {}",
+                response.status(),
+                response.text().await?
+            );
+        }
+        Ok(())
+    }
+
     async fn artifacts(&self, lease: &ActiveLease, files: &[FileMeta]) -> Result<Vec<Upload>> {
         let response = self
             .http
@@ -517,6 +548,45 @@ async fn checkpoint(
     Ok(())
 }
 
+fn needs_context(job: &crate::job::Job) -> bool {
+    job.finding
+        .as_ref()
+        .map(|finding| {
+            finding.cwe.as_deref() == Some("CWE-287")
+                || finding
+                    .title
+                    .as_deref()
+                    .map(|title| {
+                        let title = title.to_ascii_lowercase();
+                        title.contains("auth")
+                            || title.contains("login")
+                            || title.contains("admin")
+                            || title.contains("acceso")
+                    })
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+fn context_message(job: &crate::job::Job) -> String {
+    let title = job
+        .finding
+        .as_ref()
+        .and_then(|finding| finding.title.as_deref())
+        .unwrap_or("la vulnerabilidad");
+    format!(
+        "Para validar \"{title}\" necesito una cuenta de prueba. \n         Indica usuario, contrasena y cualquier nota util (por ejemplo, una ruta o un parametro)."
+    )
+}
+
+fn context_fields() -> Value {
+    json!([
+        {"key": "username", "label": "Usuario de prueba", "kind": "text", "required": true, "placeholder": "qa@empresa.test"},
+        {"key": "password", "label": "Contrasena", "kind": "secret", "required": true},
+        {"key": "notes", "label": "Notas para el agente", "kind": "text", "required": false, "multiline": true}
+    ])
+}
+
 fn check_cancel(control: &ControlState) -> Result<()> {
     if control.cancel.load(Ordering::SeqCst) {
         bail!("cancelled by control plane");
@@ -597,11 +667,33 @@ async fn execute(
         )
         .await?;
 
+    if let Some(context) = &job.context {
+        record(
+            &mut events,
+            "context",
+            &format!(
+                "request {} values={} note={}",
+                context.request_id,
+                context.values.len(),
+                context.note.is_some()
+            ),
+        );
+    } else if needs_context(job) {
+        let message = context_message(job);
+        client
+            .context_request(&active, &message, context_fields())
+            .await?;
+        record(&mut events, "context_request", "waiting for operator input");
+        vm.shutdown();
+        let _ = fs::remove_dir_all(&evidence_dir);
+        return Ok(());
+    }
+
     let mut proxy = if job.secret_refs.is_empty() {
         None
     } else {
         Some(secret_proxy::spawn(secret_proxy::SecretProxyConfig {
-            bind_ip: vm.vpeer_ip(),
+            bind_ip: vm.proxy_bind_ip(cfg.base.net_mode == "shared"),
             control_url: cfg.control_url.clone(),
             runner_token: cfg.token.clone(),
             runner_id: cfg.runner_id.clone(),

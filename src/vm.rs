@@ -126,23 +126,45 @@ impl Vm {
         format!("10.200.{}.1", self.idx)
     }
 
-    async fn setup_netns(&mut self, _cfg: &Config, target: &Target) -> Result<()> {
-        let holder = Command::new("unshare")
-            .args(["-n", "--", "sleep", "3600"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn network namespace holder")?;
-        let pid = holder.id();
-        self.holder = Some(holder);
-        self.wait_holder(pid).await?;
+    /// Address the guest can use to reach host-side helpers (secret proxy).
+    pub fn proxy_bind_ip(&self, shared: bool) -> String {
+        if shared {
+            self.guest_gateway()
+        } else {
+            self.vpeer_ip()
+        }
+    }
+
+    async fn setup_netns(&mut self, cfg: &Config, target: &Target) -> Result<()> {
+        let shared = cfg.net_mode == "shared";
+        let pid = if shared {
+            std::process::id()
+        } else {
+            let holder = Command::new("unshare")
+                .args(["-n", "--", "sleep", "3600"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("spawn network namespace holder")?;
+            let pid = holder.id();
+            self.holder = Some(holder);
+            self.wait_holder(pid).await?;
+            pid
+        };
 
         let tap = self.tap();
         let veth = self.veth();
         let vpeer = self.vpeer();
 
-        nsenter(pid, &["ip", "link", "set", "lo", "up"])?;
-        nsenter(pid, &["ip", "tuntap", "add", "dev", &tap, "mode", "tap"])?;
+        if shared {
+            // The runner namespace already has an uplink (container or
+            // dedicated netns). Attach the TAP directly to it.
+            let _ = Command::new("ip").args(["link", "del", &tap]).output();
+            ip(&["tuntap", "add", "dev", &tap, "mode", "tap"])?;
+        } else {
+            nsenter(pid, &["ip", "link", "set", "lo", "up"])?;
+            nsenter(pid, &["ip", "tuntap", "add", "dev", &tap, "mode", "tap"])?;
+        }
         nsenter(
             pid,
             &[
@@ -156,54 +178,57 @@ impl Vm {
         )?;
         nsenter(pid, &["ip", "link", "set", &tap, "up"])?;
 
-        let _ = Command::new("ip").args(["link", "del", &vpeer]).output();
-        let _ = Command::new("ip").args(["link", "del", &veth]).output();
-        ip(&["link", "add", &vpeer, "type", "veth", "peer", "name", &veth])?;
-        ip(&["link", "set", &veth, "netns", &pid.to_string()])?;
-        nsenter(
-            pid,
-            &[
-                "ip",
+        if !shared {
+            let _ = Command::new("ip").args(["link", "del", &vpeer]).output();
+            let _ = Command::new("ip").args(["link", "del", &veth]).output();
+            ip(&["link", "add", &vpeer, "type", "veth", "peer", "name", &veth])?;
+            ip(&["link", "set", &veth, "netns", &pid.to_string()])?;
+            nsenter(
+                pid,
+                &[
+                    "ip",
+                    "addr",
+                    "add",
+                    &format!("{}/30", self.veth_ip()),
+                    "dev",
+                    &veth,
+                ],
+            )?;
+            nsenter(pid, &["ip", "link", "set", &veth, "up"])?;
+
+            ip(&[
                 "addr",
                 "add",
-                &format!("{}/30", self.veth_ip()),
+                &format!("{}/30", self.vpeer_ip()),
                 "dev",
-                &veth,
-            ],
-        )?;
-        nsenter(pid, &["ip", "link", "set", &veth, "up"])?;
-
-        ip(&[
-            "addr",
-            "add",
-            &format!("{}/30", self.vpeer_ip()),
-            "dev",
-            &vpeer,
-        ])?;
-        ip(&["link", "set", &vpeer, "up"])?;
-        ip(&[
-            "route",
-            "add",
-            &format!("172.16.{}.0/30", self.idx),
-            "via",
-            &self.veth_ip(),
-            "dev",
-            &vpeer,
-        ])?;
-
-        nsenter(
-            pid,
-            &[
-                "ip",
+                &vpeer,
+            ])?;
+            ip(&["link", "set", &vpeer, "up"])?;
+            ip(&[
                 "route",
                 "add",
-                "default",
+                &format!("172.16.{}.0/30", self.idx),
                 "via",
-                &self.vpeer_ip(),
+                &self.veth_ip(),
                 "dev",
-                &veth,
-            ],
-        )?;
+                &vpeer,
+            ])?;
+
+            nsenter(
+                pid,
+                &[
+                    "ip",
+                    "route",
+                    "add",
+                    "default",
+                    "via",
+                    &self.vpeer_ip(),
+                    "dev",
+                    &veth,
+                ],
+            )?;
+        }
+
         nsenter_sh(
             pid,
             "echo 1 > /proc/sys/net/ipv4/ip_forward; \
@@ -212,7 +237,7 @@ impl Vm {
         )?;
 
         setup_host_nat(self.idx)?;
-        apply_allowlist(pid, &tap, target)?;
+        apply_allowlist(pid, self.idx, &tap, target)?;
         Ok(())
     }
 
@@ -234,14 +259,12 @@ impl Vm {
     }
 
     fn start_process(&mut self, cfg: &Config) -> Result<()> {
-        let holder = self
-            .holder
-            .as_ref()
-            .context("network namespace holder missing")?
-            .id();
+        let (holder, netns_path) = match &self.holder {
+            Some(holder) => (holder.id(), format!("/proc/{}/ns/net", holder.id())),
+            None => (std::process::id(), "/proc/self/ns/net".to_string()),
+        };
         let holder_ticks = jail::start_ticks(holder).context("read holder start time")?;
-        let netns =
-            fs::File::open(format!("/proc/{holder}/ns/net")).context("open network namespace")?;
+        let netns = fs::File::open(&netns_path).context("open network namespace")?;
 
         let log = fs::File::create(self.run_dir.join("firecracker.log"))?;
         let err = log.try_clone()?;
@@ -476,6 +499,9 @@ impl Vm {
         let _ = Command::new("ip")
             .args(["link", "del", &self.vpeer()])
             .output();
+        let _ = Command::new("ip")
+            .args(["link", "del", &self.tap()])
+            .output();
         let _ = Command::new("nft")
             .args([
                 "delete",
@@ -483,6 +509,9 @@ impl Vm {
                 "ip",
                 &format!("hackinfra_nat_{}", self.idx),
             ])
+            .output();
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", &format!("hinv_{}", self.idx)])
             .output();
         if let Some(path) = self.sandbox.cgroup.strip_prefix("enforced:") {
             jail::cleanup_cgroup(path);
@@ -548,25 +577,27 @@ fn nsenter_stdin(pid: u32, args: &[&str], input: &str) -> Result<()> {
     Ok(())
 }
 
-fn apply_allowlist(pid: u32, tap: &str, target: &Target) -> Result<()> {
+fn apply_allowlist(pid: u32, idx: u32, tap: &str, target: &Target) -> Result<()> {
     let ports = target
         .ports
         .iter()
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let table = format!("hinv_{idx}");
+    let _ = nsenter(pid, &["nft", "delete", "table", "inet", &table]);
     let rules = format!(
-        r#"table inet hinv {{
+        r#"table inet {table} {{
   chain forward {{
-    type filter hook forward priority 0; policy drop;
-    ct state established,related accept
-    iifname "{tap}" ip daddr {host} tcp dport {{ {ports} }} accept
+    type filter hook forward priority 0; policy accept;
+    iifname "{tap}" ip daddr != {host} drop
+    iifname "{tap}" tcp dport != {{ {ports} }} drop
   }}
   chain input {{
-    type filter hook input priority 0; policy drop;
-    iifname "lo" accept
+    type filter hook input priority 0; policy accept;
     iifname "{tap}" tcp dport 8088 accept
-    ct state established,related accept
+    iifname "{tap}" ip daddr {host} tcp dport {{ {ports} }} accept
+    iifname "{tap}" drop
   }}
 }}
 "#,

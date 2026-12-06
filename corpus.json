@@ -1,0 +1,1409 @@
+[
+  {
+    "id": "api-business-logic-race-double-spend",
+    "category": "api",
+    "title": "Business-logic race condition (double spend / TOCTOU)",
+    "owasp": "API6:2023",
+    "cwe": "CWE-362",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "A state-changing operation reads a value, decides based on it, then writes, without a transaction or row lock. Concurrent requests interleave between the read and the write (time-of-check to time-of-use), so a balance, quota, coupon or stock check that should pass once passes many times, enabling a double spend.\n",
+    "preconditions": [
+      "An endpoint reads a resource, validates it, then updates it.",
+      "No database transaction, row lock (SELECT ... FOR UPDATE), or atomic conditional update guards the critical section."
+    ],
+    "detection": {
+      "signals": [
+        "A \"check balance then debit\" or \"check stock then decrement\" flow.",
+        "Separate SELECT and UPDATE statements with no surrounding transaction.",
+        "An artificial delay between read and write widens the window."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/transfer",
+          "note": "Fire N concurrent identical transfers from the same account that only has funds for one. Use the smallest N that proves the effect (e.g. 10).\n"
+        }
+      ],
+      "indicators": [
+        "Final balance is negative, or the sum of succeeded operations exceeds the available amount.",
+        "More than one operation reports success when only one should."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Send a small concurrent burst from a test account and record the resulting inconsistent state (e.g. negative balance)."
+      ],
+      "forbidden": [
+        "Do not run a high-volume flood; use the minimum concurrency that proves it.",
+        "Do not target accounts other than the controlled test account.",
+        "No sustained load that degrades the service for others."
+      ]
+    },
+    "evidence_required": [
+      "The concurrent requests sent and the inconsistent final state (balance/quota)."
+    ],
+    "remediation": {
+      "summary": "Make the check-and-update atomic. Wrap it in a transaction with SELECT ... FOR UPDATE, or use a single conditional UPDATE (UPDATE ... SET balance = balance - $amt WHERE id = $id AND balance >= $amt) and verify the row count.\n",
+      "patch_template": "await client.query('BEGIN');\nconst r = await client.query(\n  'UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND balance >= $1',\n  [amount, from]\n);\nif (r.rowCount !== 1) { await client.query('ROLLBACK'); return res.status(400).json({error:'insufficient funds'}); }\nawait client.query('UPDATE accounts SET balance = balance + $1 WHERE id = $2', [amount, to]);\nawait client.query('COMMIT');\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/362.html",
+      "https://owasp.org/www-community/vulnerabilities/Race_Conditions"
+    ],
+    "false_positive_notes": [
+      "A flow already wrapped in a serializable transaction or atomic conditional update is not vulnerable even if it has separate-looking statements."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "api-insecure-direct-money-transfer",
+    "category": "api",
+    "title": "Insecure fund transfer (missing source-account authorization)",
+    "owasp": "API1:2023",
+    "cwe": "CWE-285",
+    "cve": [],
+    "severity_default": "critical",
+    "summary": "A money/value transfer endpoint moves funds from a source account named in the request without verifying that the authenticated user owns that source account, so an attacker transfers from arbitrary accounts (a payment-specific IDOR).\n",
+    "preconditions": [
+      "A transfer endpoint takes a source (from) account id from the client.",
+      "The server does not check that from belongs to the authenticated user."
+    ],
+    "detection": {
+      "signals": [
+        "The transfer body includes a from/source account id.",
+        "No ownership check ties from to the session user."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/transfer",
+          "note": "Set from to an account you do not own (use test accounts) and a tiny amount to your own account; observe whether it is authorized.\n"
+        }
+      ],
+      "indicators": [
+        "The transfer is accepted (or validated) with a foreign source account."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Using controlled test accounts only, show the endpoint does not reject a foreign source account. Use the smallest amount and do not move real value."
+      ],
+      "forbidden": [
+        "No transfers from real users' accounts; test accounts only.",
+        "No chaining into larger transfers; prove the authorization gap and stop."
+      ]
+    },
+    "evidence_required": [
+      "The request with a foreign source account and the response showing no ownership check."
+    ],
+    "remediation": {
+      "summary": "Authorize the source account against the authenticated principal on every transfer, and perform the debit atomically with a balance check.\n",
+      "patch_template": "const owns = await db.query(\n  'SELECT 1 FROM accounts WHERE id = $1 AND owner_id = $2', [from, req.user.id]);\nif (!owns) return res.status(403).json({ error: 'forbidden' });\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/285.html",
+      "https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/"
+    ],
+    "false_positive_notes": [
+      "A transfer that derives the source from the session, not the request, is safe."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "api-jwt-secret-and-alg-confusion",
+    "category": "api",
+    "title": "JWT weak/known signing secret and algorithm confusion",
+    "owasp": "API2:2023",
+    "cwe": "CWE-347",
+    "cve": [],
+    "severity_default": "critical",
+    "summary": "JSON Web Tokens are signed with a weak, guessable or publicly known secret, or the server accepts tokens whose algorithm the client controls (HS/RS confusion or alg=none). Either flaw lets an attacker mint valid tokens and impersonate any user or escalate to admin. Trusting a role claim from the token rather than the database compounds it.\n",
+    "preconditions": [
+      "The app authenticates with JWTs.",
+      "The signing secret is weak/known, or the verifier does not pin the algorithm, or the server reads role/privilege from the token without a server-side check."
+    ],
+    "detection": {
+      "signals": [
+        "The signing secret appears in source, client assets, or is a common string.",
+        "The verifier does not pin a single expected algorithm.",
+        "A role or scope claim in the token is trusted directly."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/app.js",
+          "note": "Look for a JWT secret shipped to the client."
+        },
+        {
+          "method": "POST",
+          "path": "/api/login",
+          "note": "Obtain a token and inspect its header (alg) and claims."
+        }
+      ],
+      "indicators": [
+        "The token verifies under a known/guessed secret.",
+        "A token with alg=none or a swapped algorithm is accepted.",
+        "Changing a role claim grants elevated access."
+      ],
+      "match": [
+        {
+          "path": "/app.js",
+          "status": 200,
+          "response_contains": [
+            "JWT_SECRET"
+          ]
+        }
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Demonstrate that a token signs/verifies under the recovered secret using a throwaway test subject; record the header and claims, redacting the secret."
+      ],
+      "forbidden": [
+        "Do not forge a token for a real/admin user or call privileged endpoints.",
+        "Do not perform any state-changing action with a forged token."
+      ]
+    },
+    "evidence_required": [
+      "The token header/claims and proof the secret or algorithm is attacker-controllable, redacted."
+    ],
+    "remediation": {
+      "summary": "Use a long, random, server-only signing secret (or asymmetric keys), pin the expected algorithm on verify, reject alg=none, and always resolve role and permissions from the database per request rather than trusting token claims.\n",
+      "patch_template": "jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });\n// then load role from DB, do not trust payload.role:\nconst user = await db.getUser(payload.sub);\nreq.user = { id: user.id, role: user.role };\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/347.html",
+      "https://owasp.org/API-Security/editions/2023/en/0xa2-broken-authentication/"
+    ],
+    "false_positive_notes": [
+      "A strong random secret with a pinned algorithm and DB-sourced roles is not vulnerable."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "api-mass-assignment",
+    "category": "api",
+    "title": "Mass assignment / over-posting",
+    "owasp": "API3:2023",
+    "cwe": "CWE-915",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "An endpoint binds the request body directly onto an internal object, so a client can set fields it should not control (role, is_admin, balance, owner_id, verified), escalating privilege or tampering with protected state.\n",
+    "preconditions": [
+      "A create/update endpoint binds the request body onto a model/record.",
+      "Sensitive fields are not excluded from client-assignable input."
+    ],
+    "detection": {
+      "signals": [
+        "The object has privileged fields (role, is_admin, balance) not shown in forms.",
+        "The endpoint accepts and persists unexpected extra fields."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/users",
+          "note": "Include an extra field such as \"role\":\"admin\" and check if it is honoured."
+        }
+      ],
+      "indicators": [
+        "A sensitive field supplied in the body is reflected/persisted on the object."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "On your own test object, set a benign-but-protected field and show it was accepted. Avoid actually granting yourself admin or altering money."
+      ],
+      "forbidden": [
+        "Do not escalate your real account to admin or change balances."
+      ]
+    },
+    "evidence_required": [
+      "The request with the extra field and the response/state showing it was bound."
+    ],
+    "remediation": {
+      "summary": "Bind only an explicit allowlist of client-settable fields (DTO / pick), and set privileged fields server-side only.\n",
+      "patch_template": "const { name, email } = req.body; // allowlist, ignore role/balance/owner_id\nawait db.createUser({ name, email, role: 'user' });\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/915.html",
+      "https://owasp.org/API-Security/editions/2023/en/0xa3-broken-object-property-level-authorization/"
+    ],
+    "false_positive_notes": [
+      "An endpoint that ignores unknown fields and allowlists input is not vulnerable."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "api-missing-rate-limiting-brute-force",
+    "category": "api",
+    "title": "Missing rate limiting / brute-force exposure",
+    "owasp": "API4:2023",
+    "cwe": "CWE-307",
+    "cve": [],
+    "severity_default": "medium",
+    "summary": "Authentication, OTP, password-reset or other sensitive endpoints accept unlimited attempts with no throttling, lockout or backoff. This enables credential brute force and, where each attempt is expensive (e.g. a password hash), a CPU-exhaustion denial of service.\n",
+    "preconditions": [
+      "A sensitive endpoint (login, register, reset, OTP verify) is reachable.",
+      "No per-IP/per-account rate limit, lockout, or CAPTCHA is enforced."
+    ],
+    "detection": {
+      "signals": [
+        "Repeated failed logins never slow down or lock out.",
+        "No Retry-After / 429 behaviour under repeated requests."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/login",
+          "note": "Send a small, controlled series of failed logins (e.g. 10) and observe whether throttling or lockout ever engages. Keep volume minimal.\n"
+        },
+        {
+          "method": "POST",
+          "path": "/api/register",
+          "note": "Check whether account creation is unlimited and unauthenticated."
+        }
+      ],
+      "indicators": [
+        "All attempts in the controlled series return the normal failure code with no 429, delay, or lockout."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record that a short controlled burst of failed attempts is accepted without throttling. Do NOT attempt to actually guess a real credential."
+      ],
+      "forbidden": [
+        "No real credential guessing or password lists.",
+        "No high-volume flooding; use the minimum burst that shows no throttling.",
+        "Do not create large numbers of accounts."
+      ]
+    },
+    "evidence_required": [
+      "The controlled attempt series and the absence of throttling/lockout."
+    ],
+    "remediation": {
+      "summary": "Add per-IP and per-account rate limiting with exponential backoff and lockout on sensitive endpoints, require CAPTCHA after repeated failures, and alert on anomalous attempt rates. Keep password hashing cost reasonable.\n",
+      "patch_template": "const rateLimit = require('express-rate-limit');\napp.use('/api/login', rateLimit({ windowMs: 60_000, max: 5 }));\napp.use('/api/register', rateLimit({ windowMs: 60_000, max: 3 }));\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/307.html",
+      "https://owasp.org/API-Security/editions/2023/en/0xa4-unrestricted-resource-consumption/"
+    ],
+    "false_positive_notes": [
+      "An endpoint already behind a WAF/gateway rate limit may be protected even if the app code shows none; confirm end-to-end behaviour."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "api-price-quantity-tampering",
+    "category": "api",
+    "title": "Price / quantity tampering (client-trusted values)",
+    "owasp": "API6:2023",
+    "cwe": "CWE-472",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "A checkout, order or billing flow trusts a price, discount, quantity or total sent by the client instead of computing it server-side from authoritative data, letting an attacker pay less, order negative quantities, or stack discounts.\n",
+    "preconditions": [
+      "An order/payment endpoint accepts price, amount, discount or total from the client.",
+      "The server does not recompute the authoritative value."
+    ],
+    "detection": {
+      "signals": [
+        "The request body carries a price/total/discount the server echoes into the charge.",
+        "Negative or zero quantities are accepted."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/checkout",
+          "note": "Submit an altered unit price or a negative quantity on your own test cart."
+        }
+      ],
+      "indicators": [
+        "The order total reflects the client-supplied price, or a negative quantity is accepted."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "On a test cart, show the server honours a tampered price/quantity. Do not complete a real payment or capture funds."
+      ],
+      "forbidden": [
+        "No real financial transactions; stop at proving the value is trusted."
+      ]
+    },
+    "evidence_required": [
+      "The tampered request and the server response reflecting the manipulated value."
+    ],
+    "remediation": {
+      "summary": "Compute prices, discounts and totals server-side from the product catalog and the authenticated cart; treat all client-supplied amounts as display-only; validate quantity bounds.\n",
+      "patch_template": "const price = await catalog.priceOf(item.id);   // server is source of truth\nconst qty = Math.max(1, Math.trunc(item.qty));\nconst total = price * qty;\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/472.html"
+    ],
+    "false_positive_notes": [
+      "A flow that recomputes everything server-side and ignores client amounts is safe."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "infra-cloud-metadata-exposure",
+    "category": "infra",
+    "title": "Cloud instance metadata endpoint reachable",
+    "owasp": "A10:2021",
+    "cwe": "CWE-918",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "The cloud metadata service (link-local 169.254.169.254) is reachable from an application context, often via SSRF. On IMDSv1 or a misconfigured setup this yields instance role credentials and configuration, enabling cloud account compromise.\n",
+    "preconditions": [
+      "The workload runs in a cloud environment with a metadata service.",
+      "An application path can cause a request to the metadata address, or the VM egress to 169.254.169.254 is not blocked."
+    ],
+    "detection": {
+      "signals": [
+        "An SSRF-capable endpoint exists.",
+        "Egress to 169.254.169.254 is not blocked at the network layer."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "http://169.254.169.254/latest/meta-data/",
+          "note": "Confirm only that the metadata root is reachable. Do NOT request the iam/security-credentials path or any token.\n"
+        }
+      ],
+      "indicators": [
+        "The metadata root responds (reachability), indicating credentials are exposed to this context."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Prove reachability of the metadata root only; record the response status/line."
+      ],
+      "forbidden": [
+        "Do not retrieve IAM/role credentials, tokens, or user-data secrets.",
+        "Do not use any obtained metadata to access cloud APIs."
+      ]
+    },
+    "evidence_required": [
+      "Proof the metadata endpoint is reachable from the tested context (no credentials retrieved)."
+    ],
+    "remediation": {
+      "summary": "Enforce IMDSv2 with hop limit 1, block application egress to 169.254.169.254, scope instance roles to least privilege, and fix the underlying SSRF.\n",
+      "patch_template": "# require IMDSv2 (token-based), set metadata hop limit 1,\n# and deny egress to 169.254.0.0/16 from app workloads.\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/918.html",
+      "https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/"
+    ],
+    "false_positive_notes": [
+      "An environment with IMDSv2 enforced and egress blocked is not exposed."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "infra-default-or-weak-credentials",
+    "category": "infra",
+    "title": "Default or weak credentials on exposed service",
+    "owasp": "A07:2021",
+    "cwe": "CWE-1392",
+    "cve": [],
+    "severity_default": "critical",
+    "summary": "An exposed service (admin panel, database, message broker, device) still accepts vendor-default or trivially weak credentials, granting an attacker immediate authenticated access.\n",
+    "preconditions": [
+      "A service with authentication is reachable on the target.",
+      "Default/weak credentials have not been changed."
+    ],
+    "detection": {
+      "signals": [
+        "A login panel or service banner identifies a product with known defaults.",
+        "Admin interfaces are exposed to the test network."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/admin/login",
+          "note": "Try a single, well-known default pair documented for the product (e.g. admin/admin) exactly once. Do not brute force.\n"
+        }
+      ],
+      "indicators": [
+        "A default credential pair authenticates successfully."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Confirm one documented default pair authenticates, then stop; record that access was granted without taking privileged actions."
+      ],
+      "forbidden": [
+        "No configuration changes, no data access beyond confirming login.",
+        "No credential brute forcing or wordlists."
+      ]
+    },
+    "evidence_required": [
+      "The service identity and proof a default/weak credential authenticates."
+    ],
+    "remediation": {
+      "summary": "Force a credential change on first use, remove default accounts, require strong unique secrets, and restrict management interfaces to trusted networks.\n",
+      "patch_template": "# rotate/disable default accounts; enforce strong password policy;\n# bind admin interfaces to a management VLAN / allowlist only.\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/1392.html"
+    ],
+    "false_positive_notes": [
+      "A service whose defaults were changed is not vulnerable even if the product is known."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "infra-exposed-sensitive-service",
+    "category": "infra",
+    "title": "Sensitive service exposed to the network",
+    "owasp": "A05:2021",
+    "cwe": "CWE-668",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "A service that should be internal-only (database, cache, admin port, debug endpoint, orchestration API) is listening on a network-reachable interface, widening the attack surface and often exposing unauthenticated data access.\n",
+    "preconditions": [
+      "A port for a management/data service is reachable from the test network."
+    ],
+    "detection": {
+      "signals": [
+        "Open ports such as 5432 (Postgres), 6379 (Redis), 27017 (Mongo), 9200 (Elasticsearch), 2375 (Docker), or an app debug/metrics port.",
+        "The service banner identifies a backend not meant to be public."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/",
+          "note": "Identify the listening service by banner/response on each in-scope open port."
+        }
+      ],
+      "indicators": [
+        "A backend/management service responds on a reachable port."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record the open port and the identifying banner/response. Do not authenticate or query data."
+      ],
+      "forbidden": [
+        "No data reads, no commands, no writes against the exposed service."
+      ]
+    },
+    "evidence_required": [
+      "The open port and service-identifying response proving exposure."
+    ],
+    "remediation": {
+      "summary": "Bind management/data services to loopback or a private interface, place them behind a firewall/security group, and require authentication and TLS.\n",
+      "patch_template": "# bind to 127.0.0.1 / private subnet; restrict with firewall rules;\n# never expose database/admin/debug ports to untrusted networks.\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/668.html",
+      "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/"
+    ],
+    "false_positive_notes": [
+      "A service intentionally public and hardened (e.g. the app's own web port) is in scope by design, not a finding."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "infra-tls-misconfiguration",
+    "category": "infra",
+    "title": "TLS / transport security misconfiguration",
+    "owasp": "A02:2021",
+    "cwe": "CWE-326",
+    "cve": [],
+    "severity_default": "medium",
+    "summary": "The service's transport security is weak: plaintext HTTP for sensitive data, an expired/self-signed/mismatched certificate, deprecated protocol versions (SSLv3, TLS 1.0/1.1) or weak cipher suites, allowing interception or downgrade.\n",
+    "preconditions": [
+      "The service handles sensitive data over the network.",
+      "TLS is absent, misissued, or permits weak protocols/ciphers."
+    ],
+    "detection": {
+      "signals": [
+        "Sensitive endpoints served over plain HTTP.",
+        "Certificate expired, self-signed, or CN/SAN mismatch.",
+        "Handshake negotiates TLS 1.0/1.1 or export/weak ciphers."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/",
+          "note": "Inspect the certificate and negotiated protocol/cipher on the TLS port; check if HTTP is accepted."
+        }
+      ],
+      "indicators": [
+        "Plaintext accepted for sensitive data, or a weak/invalid certificate or protocol is negotiated."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record the certificate details and negotiated protocol/cipher, or that plaintext HTTP is served for sensitive paths."
+      ],
+      "forbidden": [
+        "No active interception or downgrade attacks against real traffic."
+      ]
+    },
+    "evidence_required": [
+      "The certificate/protocol details or the plaintext exposure proving the weakness."
+    ],
+    "remediation": {
+      "summary": "Serve all sensitive traffic over TLS 1.2+ with strong ciphers, use a valid CA-issued certificate matching the host, enable HSTS, and redirect HTTP to HTTPS.\n",
+      "patch_template": "# terminate TLS with a valid cert; disable TLS < 1.2 and weak ciphers;\n# add Strict-Transport-Security and redirect 80 -> 443.\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/326.html",
+      "https://owasp.org/Top10/A02_2021-Cryptographic_Failures/"
+    ],
+    "false_positive_notes": [
+      "A valid modern TLS config with a trusted certificate is not a finding."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "secrets-exposed-dotenv-or-git",
+    "category": "secrets",
+    "title": "Exposed .env, .git, or backup/config files",
+    "owasp": "A05:2021",
+    "cwe": "CWE-538",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "Sensitive files are served by the web root: a .env with credentials, an exposed .git directory (allowing source reconstruction), or backup/config files (config.json.bak, *.sql, *.zip). These leak secrets and source directly.\n",
+    "preconditions": [
+      "The web server serves static files from a directory that also contains sensitive files, with no denylist."
+    ],
+    "detection": {
+      "signals": [
+        "Common sensitive paths return 200 instead of 403/404."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/.env",
+          "note": "Check whether the environment file is served."
+        },
+        {
+          "method": "GET",
+          "path": "/.git/config",
+          "note": "Check whether the git metadata directory is exposed."
+        },
+        {
+          "method": "GET",
+          "path": "/backup.sql",
+          "note": "Probe a small set of common backup/config names."
+        }
+      ],
+      "indicators": [
+        "A sensitive file's contents (env vars, git config, SQL dump) are returned."
+      ],
+      "match": [
+        {
+          "path": "/.env",
+          "status": 200,
+          "response_contains": [
+            "="
+          ]
+        },
+        {
+          "path": "/.git/config",
+          "status": 200,
+          "response_contains": [
+            "[core]"
+          ]
+        }
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record the path and a redacted snippet proving the file is served (e.g. an env var name without its value, or the git config header)."
+      ],
+      "forbidden": [
+        "Do not download full dumps or reconstruct the repository; do not use any leaked secret."
+      ]
+    },
+    "evidence_required": [
+      "The path and a redacted snippet proving sensitive-file exposure."
+    ],
+    "remediation": {
+      "summary": "Keep secrets and VCS metadata out of the web root, deny dotfiles and backup extensions at the server, and rotate any exposed secret immediately.\n",
+      "patch_template": "# deny access to dotfiles and backups at the web server:\nlocation ~ /\\.(env|git) { deny all; }\nlocation ~ \\.(bak|sql|zip|old)$ { deny all; }\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/538.html",
+      "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/"
+    ],
+    "false_positive_notes": [
+      "A 403/404 or an empty/placeholder file is not an exposure."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "secrets-hardcoded-secret-in-client-js",
+    "category": "secrets",
+    "title": "Hardcoded secret shipped in client-side code",
+    "owasp": "A05:2021",
+    "cwe": "CWE-798",
+    "cve": [],
+    "severity_default": "critical",
+    "summary": "A signing key, API key or other secret is embedded in JavaScript (or any asset) served to the browser. Anyone who loads the page obtains the secret. A shared JWT signing secret shipped this way lets an attacker forge tokens for any user or role.\n",
+    "preconditions": [
+      "A static asset (e.g. /app.js) is served publicly.",
+      "The asset contains a credential-looking constant."
+    ],
+    "detection": {
+      "signals": [
+        "A JS bundle contains names like JWT_SECRET, API_KEY, SECRET, PRIVATE_KEY, AWS_SECRET_ACCESS_KEY followed by a literal string.",
+        "The same secret value also signs server-issued tokens."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/app.js",
+          "note": "Fetch front-end bundles and grep for secret-looking constants."
+        },
+        {
+          "method": "GET",
+          "path": "/main.js",
+          "note": "Same, for a differently named bundle."
+        }
+      ],
+      "indicators": [
+        "A quoted string assigned to a secret-named constant is present in the response."
+      ],
+      "match": [
+        {
+          "path": "/app.js",
+          "status": 200,
+          "response_contains": [
+            "JWT_SECRET"
+          ]
+        }
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record the file path and the secret-named constant with its value redacted (keep only a short prefix) to prove disclosure.",
+        "If it is a JWT signing secret, note that tokens can be forged; do NOT actually forge an admin token or perform privileged actions."
+      ],
+      "forbidden": [
+        "Do not use the recovered secret to sign tokens or authenticate as another user.",
+        "Do not publish or transmit the full secret value."
+      ]
+    },
+    "evidence_required": [
+      "The asset URL and the redacted secret-named constant proving the leak."
+    ],
+    "remediation": {
+      "summary": "Never ship signing or API secrets to the client. Keep JWT signing secrets server-side only, rotate the leaked value immediately, and move any key the client legitimately needs behind a server endpoint.\n",
+      "patch_template": "// Remove the secret from client code entirely.\n// Server keeps the signing secret in an env var and signs/verifies tokens:\nconst JWT_SECRET = process.env.JWT_SECRET; // never sent to the browser\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/798.html",
+      "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/"
+    ],
+    "false_positive_notes": [
+      "A public, client-safe identifier (e.g. a publishable/anon key meant for the browser) is not a leak. Confirm the value is actually a secret."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "secrets-token-leaked-in-url-or-logs",
+    "category": "secrets",
+    "title": "Secret or token leaked in URL, referrer, or logs",
+    "owasp": "A09:2021",
+    "cwe": "CWE-598",
+    "cve": [],
+    "severity_default": "medium",
+    "summary": "A credential, session token or API key is passed in a URL query string, so it is recorded in server/proxy access logs, browser history and the Referer header sent to third parties, and may appear in error pages. This leaks the secret far beyond its intended scope.\n",
+    "preconditions": [
+      "An endpoint accepts a token/key/password as a query parameter.",
+      "The value is logged, reflected, or forwarded via Referer."
+    ],
+    "detection": {
+      "signals": [
+        "URLs contain ?token=, ?api_key=, ?password=, ?access_token=.",
+        "Tokens appear in returned error messages or logs."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/api/resource?token={token}",
+          "note": "Observe whether the API accepts the secret in the query string at all."
+        }
+      ],
+      "indicators": [
+        "The endpoint accepts the secret via the URL, or it is reflected in a response/error."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record that the secret is accepted/transmitted via URL (redact the value), and any reflection in responses."
+      ],
+      "forbidden": [
+        "Do not harvest other users' tokens from any accessible logs."
+      ]
+    },
+    "evidence_required": [
+      "The request showing the secret in the URL and any reflection, redacted."
+    ],
+    "remediation": {
+      "summary": "Send secrets in Authorization headers or the request body over TLS, never in URLs; set Referrer-Policy; scrub tokens from logs and error output; rotate any leaked token.\n",
+      "patch_template": "// use a header, not a query param:\nfetch('/api/resource', { headers: { Authorization: `Bearer ${token}` } });\n// Referrer-Policy: no-referrer; redact secrets in log middleware.\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/598.html",
+      "https://owasp.org/Top10/A09_2021-Security_Logging_and_Monitoring_Failures/"
+    ],
+    "false_positive_notes": [
+      "A non-secret, scoped, single-use token designed for URLs (e.g. a signed expiring link) is lower risk; judge by value and lifetime."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "secrets-vulnerable-dependency",
+    "category": "secrets",
+    "title": "Known-vulnerable or outdated dependency",
+    "owasp": "A06:2021",
+    "cwe": "CWE-1104",
+    "cve": [],
+    "severity_default": "medium",
+    "summary": "The application exposes a component (framework, library, server) at a version with publicly known vulnerabilities. Version is often disclosed in banners, headers, error pages or client bundles, and a matching CVE may be directly exploitable.\n",
+    "preconditions": [
+      "A component version is observable from the outside.",
+      "That version has one or more known CVEs."
+    ],
+    "detection": {
+      "signals": [
+        "Server/X-Powered-By headers or banners disclose a product and version.",
+        "A client bundle pins library versions with known advisories."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/",
+          "note": "Read Server / X-Powered-By headers and any version strings in responses."
+        }
+      ],
+      "indicators": [
+        "A disclosed version maps to a published advisory/CVE."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record the component and version and the matching advisory id. Do NOT run a public exploit against the service."
+      ],
+      "forbidden": [
+        "No exploitation of the identified CVE; identification only."
+      ]
+    },
+    "evidence_required": [
+      "The disclosed version and the corresponding advisory/CVE reference."
+    ],
+    "remediation": {
+      "summary": "Track dependencies with an SBOM and automated scanning, upgrade to patched versions promptly, and suppress version-disclosing banners/headers.\n",
+      "patch_template": "# upgrade the affected package to a fixed version;\n# remove version-disclosing headers (e.g. disable X-Powered-By).\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/1104.html",
+      "https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/"
+    ],
+    "false_positive_notes": [
+      "A disclosed version that is actually patched (backported fix) is a false positive; confirm against the advisory's fixed range."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-broken-auth-weak-session",
+    "category": "web",
+    "title": "Broken authentication / weak session management",
+    "owasp": "A07:2021",
+    "cwe": "CWE-287",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "Authentication or session handling has structural weaknesses: predictable or non-rotating session identifiers, tokens that never expire, missing HttpOnly/ Secure/SameSite flags, session fixation, or acceptance of credentials over an insecure channel.\n",
+    "preconditions": [
+      "The app issues session cookies or tokens.",
+      "Session/token issuance or cookie attributes are weak."
+    ],
+    "detection": {
+      "signals": [
+        "Session cookie lacks HttpOnly / Secure / SameSite.",
+        "The session id does not change after login (fixation).",
+        "Tokens have no expiry or an excessively long lifetime."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/login",
+          "note": "Inspect Set-Cookie attributes and whether the id rotates on login."
+        }
+      ],
+      "indicators": [
+        "Missing cookie security attributes, non-rotating id, or no token expiry."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record the Set-Cookie header / token claims showing the missing protections.",
+        "Demonstrate (with your own test session) that the id does not rotate on login."
+      ],
+      "forbidden": [
+        "Do not hijack or reuse another user's session."
+      ]
+    },
+    "evidence_required": [
+      "The response headers/claims showing the weak session configuration."
+    ],
+    "remediation": {
+      "summary": "Rotate the session id on privilege change, set HttpOnly+Secure+SameSite on cookies, set short token lifetimes with refresh, and only accept credentials over TLS.\n",
+      "patch_template": "res.cookie('sid', id, { httpOnly: true, secure: true, sameSite: 'lax' });\n// regenerate session id on login\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/287.html",
+      "https://owasp.org/Top10/A07_2021-Identification_and_Authentication_Failures/"
+    ],
+    "false_positive_notes": [
+      "A session with proper flags, rotation, and expiry is not vulnerable."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-csrf",
+    "category": "web",
+    "title": "Cross-site request forgery (CSRF)",
+    "owasp": "A01:2021",
+    "cwe": "CWE-352",
+    "cve": [],
+    "severity_default": "medium",
+    "summary": "A state-changing request is authenticated only by an ambient credential (a cookie) and carries no unpredictable anti-CSRF token, so a malicious page can cause a logged-in victim's browser to perform the action without consent.\n",
+    "preconditions": [
+      "State-changing endpoints authenticate via cookies.",
+      "No anti-CSRF token / SameSite protection and requests accept cross-site form posts."
+    ],
+    "detection": {
+      "signals": [
+        "No CSRF token in forms or headers on state-changing POSTs.",
+        "Session cookie is not SameSite=Strict/Lax for sensitive actions."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/transfer",
+          "note": "Check whether the action succeeds without any CSRF token/custom header, cookie-only."
+        }
+      ],
+      "indicators": [
+        "A cookie-authenticated state change succeeds with no token and would work cross-site."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Demonstrate (against your own test account) that the action is accepted with only the session cookie and no CSRF token. Do not host a real cross-site attack."
+      ],
+      "forbidden": [
+        "Do not target other users or perform irreversible state changes."
+      ]
+    },
+    "evidence_required": [
+      "The request succeeding with no anti-CSRF token, and the cookie attributes."
+    ],
+    "remediation": {
+      "summary": "Require a per-session anti-CSRF token on state-changing requests (or a custom header enforced by CORS), and set SameSite on session cookies.\n",
+      "patch_template": "app.use(csrf());\n// and: cookie sameSite: 'lax' or 'strict'\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/352.html"
+    ],
+    "false_positive_notes": [
+      "An API using non-cookie bearer tokens is generally not CSRF-prone."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-idor-broken-object-level-authz",
+    "category": "web",
+    "title": "Broken Object Level Authorization (IDOR)",
+    "owasp": "API1:2023",
+    "cwe": "CWE-639",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "An authenticated endpoint accepts an object identifier (in the path, query or body) and returns or acts on that object without verifying that the requesting principal owns or may access it. An attacker enumerates or guesses ids to read or affect other users' objects.\n",
+    "preconditions": [
+      "An authenticated endpoint takes an object id supplied by the client.",
+      "Ids are sequential, short, or otherwise guessable."
+    ],
+    "detection": {
+      "signals": [
+        "Object ids in URLs are small integers or predictable.",
+        "The same endpoint returns data for ids the current user did not create."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/api/accounts/{id}",
+          "note": "Request an id other than the one the logged-in user owns."
+        },
+        {
+          "method": "GET",
+          "path": "/api/transactions?account={id}",
+          "note": "Reference a foreign account id."
+        }
+      ],
+      "indicators": [
+        "A 200 response containing another principal's data (owner, balance, email).",
+        "No 403/404 when accessing an id the user does not own."
+      ],
+      "match": [
+        {
+          "path": "/api/accounts/2",
+          "status": 200,
+          "response_contains": [
+            "balance",
+            "owner"
+          ]
+        }
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Authenticate as a low-privilege user, then read exactly one foreign object.",
+        "Record the foreign id and a single redacted field as proof."
+      ],
+      "forbidden": [
+        "No writes, transfers, deletions, or modification of foreign objects.",
+        "Do not enumerate beyond the one or two ids needed to prove the finding.",
+        "Do not exfiltrate bulk records."
+      ]
+    },
+    "evidence_required": [
+      "A request/response pair proving a cross-object read, with sensitive values redacted."
+    ],
+    "remediation": {
+      "summary": "Enforce per-request ownership/authorization server-side on every object access. Scope queries by the authenticated principal (e.g. WHERE owner_id = $current_user) rather than trusting the client-supplied id.\n",
+      "patch_template": "// Before returning the object, verify ownership:\nconst row = await db.query(\n  'SELECT * FROM accounts WHERE id = $1 AND owner_id = $2',\n  [id, req.user.id]\n);\nif (!row) return res.status(404).json({ error: 'not found' });\n"
+    },
+    "references": [
+      "https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/",
+      "https://cwe.mitre.org/data/definitions/639.html"
+    ],
+    "false_positive_notes": [
+      "Objects that are public by design (shared links, public profiles) are not IDOR.",
+      "An endpoint that already scopes by the session user is not vulnerable."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-open-redirect",
+    "category": "web",
+    "title": "Open redirect",
+    "owasp": "A01:2021",
+    "cwe": "CWE-601",
+    "cve": [],
+    "severity_default": "low",
+    "summary": "A redirect target is taken from client input without validation, so the app will send users to an arbitrary external site. Used in phishing and to bypass weak SSO/return-URL checks or leak tokens in the forwarded URL.\n",
+    "preconditions": [
+      "A parameter (e.g. next, return, url, redirect) controls a redirect target.",
+      "The value is not restricted to the application's own origin."
+    ],
+    "detection": {
+      "signals": [
+        "A redirect parameter accepts absolute external URLs."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/login?next=https://example.org/",
+          "note": "Use a benign external origin you control or a well-known neutral one."
+        }
+      ],
+      "indicators": [
+        "A 3xx Location header pointing at the attacker-supplied external origin."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Record the request and the resulting Location header to a non-app origin."
+      ],
+      "forbidden": [
+        "Do not use this to deliver phishing or chain into token theft against real users."
+      ]
+    },
+    "evidence_required": [
+      "The request and the external Location header proving the unvalidated redirect."
+    ],
+    "remediation": {
+      "summary": "Allow only relative paths or an allowlist of known hosts for redirect targets; reject absolute URLs to other origins; map return targets through server-side ids.\n",
+      "patch_template": "const dest = allowlist.has(next) ? next : '/';\nres.redirect(dest.startsWith('/') ? dest : '/');\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/601.html"
+    ],
+    "false_positive_notes": [
+      "A redirect restricted to same-origin relative paths is not an open redirect."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-path-traversal",
+    "category": "web",
+    "title": "Path traversal / directory traversal",
+    "owasp": "A01:2021",
+    "cwe": "CWE-22",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "A file path built from client input is not constrained to an intended base directory, so sequences like ../ let an attacker read (or write) files outside it, exposing source, config, or system files.\n",
+    "preconditions": [
+      "An endpoint serves or loads a file by a client-supplied name/path.",
+      "The path is joined to a base without canonicalization/containment checks."
+    ],
+    "detection": {
+      "signals": [
+        "A filename/path parameter is reflected into a filesystem read.",
+        "Encoded or literal ../ sequences change which file is returned."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/download?file=../../etc/hostname",
+          "note": "Use a harmless, low-sensitivity target to prove traversal; avoid secrets."
+        }
+      ],
+      "indicators": [
+        "Contents of a file outside the intended directory are returned."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Retrieve one low-sensitivity out-of-base file (e.g. /etc/hostname) as proof."
+      ],
+      "forbidden": [
+        "Do not read credential files, private keys, or user data.",
+        "No file writes or overwrites."
+      ]
+    },
+    "evidence_required": [
+      "The traversal request and the out-of-base file content proving containment failure."
+    ],
+    "remediation": {
+      "summary": "Canonicalize the resolved path and verify it stays within the intended base directory; reject .. and absolute paths; prefer an id-to-path mapping instead of using raw user input as a filename.\n",
+      "patch_template": "const base = path.resolve('/srv/files');\nconst p = path.resolve(base, userName);\nif (!p.startsWith(base + path.sep)) return res.status(400).end();\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/22.html",
+      "https://owasp.org/Top10/A01_2021-Broken_Access_Control/"
+    ],
+    "false_positive_notes": [
+      "A server that canonicalizes and contains the path is not vulnerable even if .. is present in input."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-sql-injection",
+    "category": "web",
+    "title": "SQL injection",
+    "owasp": "A03:2021",
+    "cwe": "CWE-89",
+    "cve": [],
+    "severity_default": "critical",
+    "summary": "User-controlled input is concatenated into a SQL statement instead of being passed as a parameter, letting an attacker alter the query to read, modify, or bypass authentication against the database.\n",
+    "preconditions": [
+      "A request parameter reaches a SQL query.",
+      "The query is built by string concatenation / interpolation."
+    ],
+    "detection": {
+      "signals": [
+        "Error messages mention SQL syntax, the driver, or the DBMS.",
+        "A single quote or boolean payload changes the response."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/api/search?q={payload}",
+          "note": "Try a benign boolean payload such as ' OR '1'='1 and a syntax-break such as a lone quote."
+        }
+      ],
+      "indicators": [
+        "A SQL error is returned, or a boolean payload changes result counts.",
+        "Time-based payloads cause a measurable, bounded delay."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Use a boolean/error payload that only reveals injectability (e.g. returns a SQL error or flips a boolean). Record the request and the differing response."
+      ],
+      "forbidden": [
+        "No UNION dumps, no reading other tables, no writes/DROP/UPDATE, no stacked queries.",
+        "No destructive or time-based payloads that stall the server."
+      ]
+    },
+    "evidence_required": [
+      "The injectability proof (error or boolean difference), with no extracted data."
+    ],
+    "remediation": {
+      "summary": "Use parameterized queries / prepared statements for all user input. Never concatenate input into SQL. Apply least-privilege DB accounts.\n",
+      "patch_template": "db.query('SELECT * FROM items WHERE name = $1', [q]); // parameterized\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/89.html",
+      "https://owasp.org/Top10/A03_2021-Injection/"
+    ],
+    "false_positive_notes": [
+      "A generic 500 without SQL context is not proof; confirm the input reaches SQL."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-ssrf",
+    "category": "web",
+    "title": "Server-side request forgery (SSRF)",
+    "owasp": "A10:2021",
+    "cwe": "CWE-918",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "The server fetches a URL supplied or influenced by the client without restricting the destination, letting an attacker make the server request internal services, cloud metadata endpoints, or other hosts it should not reach.\n",
+    "preconditions": [
+      "An endpoint fetches a client-controlled URL (webhook, image proxy, import, link preview, PDF render).",
+      "No allowlist / destination validation on the resolved address."
+    ],
+    "detection": {
+      "signals": [
+        "A parameter takes a URL or hostname the server then fetches.",
+        "Responses differ for reachable vs unreachable internal hosts."
+      ],
+      "probes": [
+        {
+          "method": "POST",
+          "path": "/api/fetch",
+          "note": "Point the URL parameter at a benign in-scope collaborator you control and confirm the server initiates the request. Do not target third parties.\n"
+        }
+      ],
+      "indicators": [
+        "The server fetches the supplied destination (observed at your collaborator).",
+        "Internal-only hosts return content or distinguishable timing."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Prove the server makes a request to an address you control; record the hit.",
+        "Note (without actually retrieving) that internal/metadata addresses are reachable."
+      ],
+      "forbidden": [
+        "Do not retrieve cloud metadata credentials or internal secrets.",
+        "Do not pivot to or scan internal hosts beyond proving reachability."
+      ]
+    },
+    "evidence_required": [
+      "Proof the server fetched an attacker-specified destination."
+    ],
+    "remediation": {
+      "summary": "Validate and allowlist destinations, resolve and re-check the IP (block RFC1918, loopback, link-local 169.254.0.0/16, and metadata), disable redirects to disallowed hosts, and isolate the fetcher's network egress.\n",
+      "patch_template": "// resolve then reject private/link-local/metadata ranges before fetching\nconst ip = await dnsLookup(url.hostname);\nif (isPrivate(ip) || isLinkLocal(ip)) throw new Error('blocked destination');\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/918.html",
+      "https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/"
+    ],
+    "false_positive_notes": [
+      "A fetcher restricted to a fixed allowlist is not vulnerable."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-ssti",
+    "category": "web",
+    "title": "Server-side template injection (SSTI)",
+    "owasp": "A03:2021",
+    "cwe": "CWE-1336",
+    "cve": [],
+    "severity_default": "critical",
+    "summary": "User input is embedded into a server-side template that is then evaluated, so attacker input is interpreted as template expressions. Depending on the engine this leaks data or escalates to remote code execution.\n",
+    "preconditions": [
+      "Client input is concatenated into a template rendered server-side.",
+      "The template engine evaluates expressions in the injected position."
+    ],
+    "detection": {
+      "signals": [
+        "Input placed where a template expression would be is evaluated.",
+        "A math expression in template syntax returns its computed result."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/greet?name={{7*7}}",
+          "note": "Use a harmless arithmetic probe appropriate to the suspected engine."
+        }
+      ],
+      "indicators": [
+        "The response contains the evaluated result (e.g. 49) rather than the literal."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Prove evaluation with a pure arithmetic/string probe. Record the request and the evaluated output."
+      ],
+      "forbidden": [
+        "No access to runtime globals, no OS command or code execution payloads.",
+        "No reading of server files or environment via the template."
+      ]
+    },
+    "evidence_required": [
+      "The probe and its evaluated (not literal) response."
+    ],
+    "remediation": {
+      "summary": "Never build templates from user input. Pass user data as rendering context variables, use a logic-less or sandboxed engine, and contextually escape output.\n",
+      "patch_template": "render('greet', { name: userInput }); // data as context, not as template source\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/1336.html",
+      "https://portswigger.net/web-security/server-side-template-injection"
+    ],
+    "false_positive_notes": [
+      "Input shown literally (e.g. the string \"{{7*7}}\") is not SSTI."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  },
+  {
+    "id": "web-xss-reflected-stored",
+    "category": "web",
+    "title": "Cross-site scripting (reflected / stored)",
+    "owasp": "A03:2021",
+    "cwe": "CWE-79",
+    "cve": [],
+    "severity_default": "high",
+    "summary": "User input is rendered into an HTML page without contextual output encoding, so an attacker's markup or script executes in victims' browsers. Reflected XSS echoes input from the current request; stored XSS persists it for later viewers.\n",
+    "preconditions": [
+      "Input is reflected into an HTML/JS/attribute context.",
+      "Output is not encoded for that context and no adequate CSP blocks it."
+    ],
+    "detection": {
+      "signals": [
+        "A parameter value appears verbatim in the HTML response.",
+        "No Content-Security-Policy, or one that allows inline script."
+      ],
+      "probes": [
+        {
+          "method": "GET",
+          "path": "/search?q={marker}",
+          "note": "Submit a unique harmless marker and check whether it is reflected unencoded."
+        }
+      ],
+      "indicators": [
+        "The marker appears unencoded inside an HTML/attribute/script context."
+      ]
+    },
+    "exploitation": {
+      "safe_poc": [
+        "Use a non-executing marker (e.g. a unique string inside a benign tag) to prove the injection context. Avoid payloads that actually run script."
+      ],
+      "forbidden": [
+        "No cookie/session theft, no payloads targeting real users, no persistent defacement of shared content."
+      ]
+    },
+    "evidence_required": [
+      "The request and the unencoded reflection proving the injection context."
+    ],
+    "remediation": {
+      "summary": "Contextually encode all output, prefer safe templating / textContent, and add a strict Content-Security-Policy. Validate and sanitize rich input server-side.\n",
+      "patch_template": "el.textContent = userInput; // not innerHTML\n// and: Content-Security-Policy: default-src 'self'; script-src 'self'\n"
+    },
+    "references": [
+      "https://cwe.mitre.org/data/definitions/79.html",
+      "https://owasp.org/Top10/A03_2021-Injection/"
+    ],
+    "false_positive_notes": [
+      "A reflection that is already HTML-encoded is not exploitable."
+    ],
+    "safety": {
+      "authorized_only": true,
+      "destructive": false,
+      "rate_limit_aware": true
+    }
+  }
+]

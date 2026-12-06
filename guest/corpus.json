@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "api",
+      "tags": ["api", "rest", "openapi"],
+      "title": "Descubrimiento de API",
+      "guidance": "Si hay /api, /docs o respuestas JSON, busca OpenAPI, versionado y endpoints sin autenticacion. No inventes rutas: solo reporta las observadas.",
+      "probe_paths": ["/api", "/api/v1", "/api/v2", "/openapi.json", "/swagger.json", "/api/docs", "/api/swagger.json", "/.well-known/openapi.json"]
+    },
+    {
+      "id": "auth",
+      "tags": ["auth", "login", "session"],
+      "title": "Autenticacion y sesiones",
+      "guidance": "Si hay formulario de login o 401/403, evalua si hace falta una cuenta de prueba. Revisa cookies de sesion, flags HttpOnly/Secure/SameSite y redirecciones.",
+      "probe_paths": ["/login", "/signin", "/auth/login", "/logout", "/register", "/forgot-password"]
+    },
+    {
+      "id": "admin",
+      "tags": ["admin", "panel"],
+      "title": "Paneles administrativos",
+      "guidance": "Un 200 en /admin sugiere acceso sin autenticacion. Un 401/403 no es vulnerabilidad por si solo: pide credenciales para validar el impacto real.",
+      "probe_paths": ["/admin", "/administrator", "/dashboard", "/manager", "/console"]
+    },
+    {
+      "id": "headers",
+      "tags": ["headers", "tls"],
+      "title": "Headers y transporte",
+      "guidance": "Revisa HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy y cookies. Un header ausente es low salvo que habilite un ataque concreto.",
+      "probe_paths": []
+    },
+    {
+      "id": "files",
+      "tags": ["files", "exposure"],
+      "title": "Archivos y metadatos expuestos",
+      "guidance": "Prueba solo rutas conocidas de metadatos: .git/config, .env, backup, server-status. Evita wordlists agresivas.",
+      "probe_paths": ["/.git/config", "/.env", "/server-status", "/server-info", "/.DS_Store", "/backup.zip"]
+    },
+    {
+      "id": "web",
+      "tags": ["web", "forms", "redirect"],
+      "title": "Superficie web",
+      "guidance": "Sigue enlaces del mismo origen, revisa formularios y parametros visibles. No hagas fuerza bruta ni fuzzing destructivo.",
+      "probe_paths": ["/robots.txt", "/sitemap.xml", "/.well-known/security.txt"]
+    }
+  ]
+}

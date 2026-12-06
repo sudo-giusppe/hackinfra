@@ -10,6 +10,7 @@ pub struct Config {
     pub work: PathBuf,
     pub evidence: PathBuf,
     pub cgroup_root: PathBuf,
+    pub net_mode: String,
     pub providers: Vec<Provider>,
 }
 
@@ -50,6 +51,10 @@ impl Config {
             }
         }
 
+        // "isolated" (default) gives every VM its own network namespace.
+        // "shared" uses the runner network namespace, for deployments that
+        // already isolate the runner (container, dedicated netns).
+        let net_mode = std::env::var("HACKINFRA_NET_MODE").unwrap_or_else(|_| "isolated".into());
         let api_key = std::env::var("INFERENCE_API_KEY").ok();
         let model = std::env::var("INFERENCE_MODEL").unwrap_or_else(|_| "mock".into());
         let providers = std::env::var("INFERENCE_PROVIDERS")
@@ -72,6 +77,7 @@ impl Config {
             work,
             evidence,
             cgroup_root,
+            net_mode,
             providers,
         })
     }
