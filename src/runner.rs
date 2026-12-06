@@ -22,7 +22,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::time::sleep;
+use tokio::{sync::watch, time::sleep};
 
 #[derive(Clone)]
 pub struct RunnerConfig {
@@ -154,6 +154,7 @@ struct HeartbeatResponse {
 
 struct ControlState {
     cancel: AtomicBool,
+    cancel_tx: watch::Sender<bool>,
     pause: AtomicBool,
     resume: AtomicBool,
     paused: AtomicBool,
@@ -163,8 +164,10 @@ struct ControlState {
 
 impl ControlState {
     fn new() -> Self {
+        let (cancel_tx, _) = watch::channel(false);
         Self {
             cancel: AtomicBool::new(false),
+            cancel_tx,
             pause: AtomicBool::new(false),
             resume: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -176,6 +179,19 @@ impl ControlState {
             }),
             providers: Mutex::new(Vec::new()),
         }
+    }
+
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
+    }
+
+    async fn cancelled(&self) {
+        let mut rx = self.cancel_tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.changed().await;
     }
 
     fn stage(&self, stage: &str) {
@@ -428,7 +444,7 @@ async fn run_lease(cfg: &RunnerConfig, client: &Client, lease: LeaseResponse) ->
                         failures = 0;
                         if response.cancel.iter().any(|id| id == &job_id) {
                             eprintln!("cancellation received for {job_id}");
-                            control.cancel.store(true, Ordering::SeqCst);
+                            control.request_cancel();
                         }
                         if response.pause.iter().any(|id| id == &job_id) {
                             control.pause.store(true, Ordering::SeqCst);
@@ -441,7 +457,7 @@ async fn run_lease(cfg: &RunnerConfig, client: &Client, lease: LeaseResponse) ->
                         failures += 1;
                         eprintln!("heartbeat failed ({failures}/3): {err:#}");
                         if failures >= 3 {
-                            control.cancel.store(true, Ordering::SeqCst);
+                            control.request_cancel();
                         }
                     }
                 }
@@ -508,6 +524,19 @@ fn check_cancel(control: &ControlState) -> Result<()> {
     Ok(())
 }
 
+async fn cancellable<F, T>(control: &ControlState, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    if control.cancel.load(Ordering::SeqCst) {
+        bail!("cancelled by control plane");
+    }
+    tokio::select! {
+        result = future => result,
+        _ = control.cancelled() => bail!("cancelled by control plane"),
+    }
+}
+
 fn classify_error(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
     if lower.contains("cancel") {
@@ -556,8 +585,8 @@ async fn execute(
     let mut events = Vec::new();
 
     check_cancel(control)?;
-    let mut vm = Vm::boot(&cfg.base, &id, &target, Some(&image)).await?;
-    let boot = vm.wait_ready(Duration::from_secs(15)).await?;
+    let mut vm = cancellable(control, Vm::boot(&cfg.base, &id, &target, Some(&image))).await?;
+    let boot = cancellable(control, vm.wait_ready(Duration::from_secs(15))).await?;
     record(&mut events, "ping", "pong");
     checkpoint(&vm, client, &active, control).await?;
     client
@@ -595,7 +624,7 @@ async fn execute(
         })?;
         for _ in 0..8 {
             checkpoint(&vm, client, &active, control).await?;
-            let reply = vm.infer("Respond with the word OK").await?;
+            let reply = cancellable(control, vm.infer("Respond with the word OK")).await?;
             let value: Value = serde_json::from_str(&reply)
                 .with_context(|| format!("inference reply is not JSON: {reply}"))?;
             record(&mut events, "infer", &summarize_inference(&value));
@@ -627,24 +656,29 @@ async fn execute(
 
     control.stage("patching");
     checkpoint(&vm, client, &active, control).await?;
-    let target_reply = vm.egress(&target.host.to_string(), target.ports[0]).await?;
+    let target_reply = cancellable(
+        control,
+        vm.egress(&target.host.to_string(), target.ports[0]),
+    )
+    .await?;
     record(
         &mut events,
         &format!("egress {} {}", target.host, target.ports[0]),
         &target_reply,
     );
-    let internet_reply = vm.egress("1.1.1.1", 443).await?;
+    let internet_reply = cancellable(control, vm.egress("1.1.1.1", 443)).await?;
     record(&mut events, "egress 1.1.1.1 443", &internet_reply);
     let egress_blocked = internet_reply.starts_with("blocked");
     let probe_port = if target.ports.contains(&9) { 10 } else { 9 };
-    let blocked_port_reply = vm.egress(&target.host.to_string(), probe_port).await?;
+    let blocked_port_reply =
+        cancellable(control, vm.egress(&target.host.to_string(), probe_port)).await?;
     record(
         &mut events,
         &format!("egress {} {}", target.host, probe_port),
         &blocked_port_reply,
     );
     let blocked_port = blocked_port_reply.starts_with("blocked");
-    let metadata_reply = vm.egress("169.254.169.254", 80).await?;
+    let metadata_reply = cancellable(control, vm.egress("169.254.169.254", 80)).await?;
     record(&mut events, "egress 169.254.169.254 80", &metadata_reply);
     let metadata_blocked = metadata_reply.starts_with("blocked");
     if !egress_blocked {
@@ -659,7 +693,7 @@ async fn execute(
 
     control.stage("validating");
     checkpoint(&vm, client, &active, control).await?;
-    let task_reply = vm.task(&id).await?;
+    let task_reply = cancellable(control, vm.task(&id)).await?;
     record(&mut events, &format!("task {id}"), &task_reply);
     if !task_reply.starts_with("task-ok") {
         bail!("guest task failed: {task_reply}");
@@ -824,23 +858,27 @@ async fn run_network_scan(
     evidence::create_image(&image)?;
     let mut events = Vec::new();
 
-    let mut vm = Vm::boot(&cfg.base, &job.id, target, Some(&image)).await?;
-    let boot = vm.wait_ready(Duration::from_secs(15)).await?;
+    let mut vm = cancellable(control, Vm::boot(&cfg.base, &job.id, target, Some(&image))).await?;
+    let boot = cancellable(control, vm.wait_ready(Duration::from_secs(15))).await?;
     record(&mut events, "ping", "pong");
     client
         .state(&active, "RUNNING", "network scan started")
         .await?;
 
-    let target_reply = vm.egress(&target.host.to_string(), target.ports[0]).await?;
+    let target_reply = cancellable(
+        control,
+        vm.egress(&target.host.to_string(), target.ports[0]),
+    )
+    .await?;
     record(
         &mut events,
         &format!("egress {} {}", target.host, target.ports[0]),
         &target_reply,
     );
-    let internet_reply = vm.egress("1.1.1.1", 443).await?;
+    let internet_reply = cancellable(control, vm.egress("1.1.1.1", 443)).await?;
     record(&mut events, "egress 1.1.1.1 443", &internet_reply);
     let egress_blocked = internet_reply.starts_with("blocked");
-    let metadata_reply = vm.egress("169.254.169.254", 80).await?;
+    let metadata_reply = cancellable(control, vm.egress("169.254.169.254", 80)).await?;
     record(&mut events, "egress 169.254.169.254 80", &metadata_reply);
     let metadata_blocked = metadata_reply.starts_with("blocked");
     if !egress_blocked {
@@ -853,9 +891,11 @@ async fn run_network_scan(
         bail!("target is unreachable from the scan microVM: {target_reply}");
     }
 
-    let scan_reply = vm
-        .scan(&job.id, &target.host.to_string(), &target.ports)
-        .await?;
+    let scan_reply = cancellable(
+        control,
+        vm.scan(&job.id, &target.host.to_string(), &target.ports),
+    )
+    .await?;
     record(&mut events, &format!("scan {}", job.id), &scan_reply);
     if !scan_reply.starts_with("scan-ok") {
         bail!("guest scan failed: {scan_reply}");
