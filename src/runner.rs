@@ -331,6 +331,22 @@ impl Client {
         Ok(())
     }
 
+    async fn repo_tarball(&self, lease: &ActiveLease) -> Result<Vec<u8>> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/internal/v1/leases/{}/repo",
+                self.base, lease.lease_id
+            ))
+            .header("x-runner-token", &self.token)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            bail!("repo tarball returned {}", response.status());
+        }
+        Ok(response.bytes().await?.to_vec())
+    }
+
     async fn context_request(
         &self,
         lease: &ActiveLease,
@@ -870,6 +886,37 @@ async fn execute(
     let evidence_image_sha256 = evidence::sha256_file(&image)?;
     let artifacts = evidence::extract(&image, &evidence_dir.join("artifacts"))?;
     let authenticated_findings = read_findings(&evidence_dir.join("artifacts/findings.json"));
+    if let (Some(repo), Some(finding)) = (&job.service_repo, &job.finding) {
+        if repo.repo_provider.as_deref() == Some("github") && repo.repo.is_some() {
+            match cancellable(control, client.repo_tarball(&active)).await {
+                Ok(tarball) => {
+                    let providers = cfg.base.providers_for(crate::job::JobKind::Investigation);
+                    match cancellable(
+                        control,
+                        crate::patch::generate(
+                            &providers,
+                            job,
+                            finding,
+                            repo,
+                            &tarball,
+                            &evidence_dir,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Some(diff)) => record(
+                            &mut events,
+                            "patch",
+                            &format!("generated diff {} bytes", diff.len()),
+                        ),
+                        Ok(None) => record(&mut events, "patch", "no applicable diff"),
+                        Err(err) => record(&mut events, "patch", &format!("failed: {err:#}")),
+                    }
+                }
+                Err(err) => record(&mut events, "repo", &format!("fetch failed: {err:#}")),
+            }
+        }
+    }
     let guest_report = read_report(&evidence_dir.join("artifacts/report.json"));
     let report = enrich_report(guest_report, job, &target, &task_reply);
     let control_log_sha256 = evidence::write_control_log(&evidence_dir, &events)?;

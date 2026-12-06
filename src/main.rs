@@ -4,6 +4,7 @@ mod evidence;
 mod inference;
 mod jail;
 mod job;
+mod patch;
 mod runner;
 mod secret_proxy;
 mod vm;

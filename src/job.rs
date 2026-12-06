@@ -136,6 +136,10 @@ pub struct Finding {
     #[serde(default)]
     pub hint: Option<String>,
     #[serde(default)]
+    pub impact: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub severity: Option<String>,
@@ -143,6 +147,16 @@ pub struct Finding {
     pub cve: Option<String>,
     #[serde(default)]
     pub cwe: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceRepo {
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub repo_provider: Option<String>,
+    #[serde(default)]
+    pub branches: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -231,6 +245,8 @@ pub struct Job {
     pub finding: Option<Finding>,
     #[serde(default)]
     pub context: Option<JobContext>,
+    #[serde(default)]
+    pub service_repo: Option<ServiceRepo>,
     pub callback_url: Option<String>,
     pub kind: JobKind,
     pub scan: Option<ScanSpec>,

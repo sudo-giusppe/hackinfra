@@ -285,6 +285,25 @@ async fn handle(
     .await
 }
 
+pub async fn complete_provider(
+    providers: &[Provider],
+    prompt: &str,
+    max_tokens: u64,
+) -> Result<(String, u64, String)> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .context("build code-analysis HTTP client")?;
+    let mut last = anyhow::anyhow!("no providers configured");
+    for provider in providers {
+        match call_provider(&client, provider, prompt, max_tokens).await {
+            Ok((content, tokens)) => return Ok((content, tokens, provider.name.clone())),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
+}
+
 async fn call_provider(
     client: &Client,
     provider: &Provider,
