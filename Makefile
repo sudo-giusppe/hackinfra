@@ -1,4 +1,4 @@
-.PHONY: artifacts rootfs build run test-m1 test-m2 test-m3 test-m4 test-m5 test-demo clean
+.PHONY: artifacts rootfs build run runner test clean
 
 artifacts:
 	./scripts/fetch-artifacts.sh
@@ -12,23 +12,11 @@ build:
 run: artifacts rootfs
 	./scripts/spike.sh
 
-test-m1: artifacts rootfs
-	./scripts/m1-test.sh
+runner: build
+	./target/release/hackinfra runner
 
-test-m2: artifacts rootfs
-	./scripts/m2-test.sh
-
-test-m3: artifacts rootfs
-	./scripts/m3-test.sh
-
-test-m4: artifacts rootfs
-	./scripts/m4-test.sh
-
-test-m5: artifacts rootfs
-	./scripts/m5-test.sh
-
-test-demo: artifacts rootfs
-	./scripts/demo-test.sh
+test:
+	cargo test --release
 
 clean:
 	rm -rf target .artifacts

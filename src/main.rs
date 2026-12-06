@@ -1,22 +1,13 @@
-mod api;
 mod config;
-mod control;
-mod events;
 mod evidence;
 mod inference;
 mod jail;
 mod job;
-mod quota;
-mod reaper;
 mod runner;
 mod secret_proxy;
-mod secrets;
-mod storage;
-mod store;
 mod vm;
-mod worker;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use config::Config;
 use job::Target;
 use std::process::Command;
@@ -28,19 +19,12 @@ use tokio::{
 
 #[tokio::main]
 async fn main() {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
+    let command = std::env::args().nth(1).unwrap_or_else(|| "spike".into());
     let result = match command.as_str() {
-        "serve" => {
-            if std::env::var("DATABASE_URL").is_ok() {
-                control::serve().await
-            } else {
-                serve_legacy().await
-            }
-        }
         "runner" => runner::serve().await,
         "spike" => spike().await,
         other => {
-            eprintln!("unknown command {other:?}; use serve, runner or spike");
+            eprintln!("unknown command {other:?}; use runner or spike");
             std::process::exit(2);
         }
     };
@@ -49,29 +33,6 @@ async fn main() {
         eprintln!("FAIL: {err:#}");
         std::process::exit(1);
     }
-}
-
-async fn serve_legacy() -> Result<()> {
-    let cfg = Config::load()?;
-    ensure_outer_target()?;
-    let bind = cfg.bind;
-    let state = api::AppState::new(cfg);
-    let report = reaper::reconcile(&state).await?;
-    if report.reaped > 0 || report.restored > 0 {
-        println!(
-            "reconciled: reaped {} orphan microVMs, restored {} interrupted jobs",
-            report.reaped, report.restored
-        );
-    }
-    reaper::spawn(state.clone());
-    let app = api::router(state);
-
-    let listener = TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("bind API at {bind}"))?;
-    println!("listening on http://{bind}");
-    axum::serve(listener, app).await?;
-    Ok(())
 }
 
 async fn spike() -> Result<()> {
