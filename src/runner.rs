@@ -805,33 +805,41 @@ async fn execute(
         .and_then(|context| context.secret_refs.get("password"))
         .cloned()
         .unwrap_or_default();
-    let task_reply = if !user_ref.is_empty() && !pass_ref.is_empty() {
-        let scheme = if target.ports.contains(&443) {
-            "https"
-        } else {
-            "http"
-        };
-        let proxy_ip = vm.proxy_bind_ip(cfg.base.net_mode == "shared");
-        let hostname = target.hostname.clone().unwrap_or_default();
-        cancellable(
-            control,
-            vm.investigate(
-                &id,
-                &target.host.to_string(),
-                &target.ports,
-                &hostname,
-                &proxy_ip,
-                scheme,
-                &user_ref,
-                &pass_ref,
-            ),
-        )
-        .await?
+    let scheme = if target.ports.contains(&443) {
+        "https"
     } else {
-        cancellable(control, vm.task(&id)).await?
+        "http"
     };
+    let proxy_ip = vm.proxy_bind_ip(cfg.base.net_mode == "shared");
+    let hostname = target.hostname.clone().unwrap_or_default();
+    let task_reply = cancellable(
+        control,
+        vm.investigate(
+            &id,
+            &target.host.to_string(),
+            &target.ports,
+            &hostname,
+            &proxy_ip,
+            scheme,
+            &user_ref,
+            &pass_ref,
+        ),
+    )
+    .await?;
     record(&mut events, &format!("task {id}"), &task_reply);
-    if !task_reply.starts_with("task-ok") && !task_reply.starts_with("investigate-ok") {
+    if task_reply == "investigate-auth" {
+        if job.context.is_none() {
+            let message = context_message(job);
+            client
+                .context_request(&active, &message, context_fields())
+                .await?;
+            record(&mut events, "context_request", "waiting for operator input");
+            vm.shutdown();
+            let _ = fs::remove_dir_all(&evidence_dir);
+            return Ok(());
+        }
+    }
+    if !task_reply.starts_with("investigate-ok") && !task_reply.starts_with("task-ok") {
         bail!("guest task failed: {task_reply}");
     }
     checkpoint(&vm, client, &active, control).await?;

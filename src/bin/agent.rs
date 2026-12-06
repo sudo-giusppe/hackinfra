@@ -251,16 +251,19 @@ fn normalize_context(value: Option<&Value>) -> Option<Value> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "investigate" {
-        if let Err(err) = investigate(&args) {
-            eprintln!("agent investigate failed: {err:#}");
-            let evidence = std::env::var("AGENT_EVIDENCE").unwrap_or_else(|_| "/evidence".into());
-            let _ = fs::write(
-                format!("{evidence}/scan.log"),
-                format!("investigate error={err:#}\n"),
-            );
-            std::process::exit(1);
+        match investigate(&args) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("agent investigate failed: {err:#}");
+                let evidence =
+                    std::env::var("AGENT_EVIDENCE").unwrap_or_else(|_| "/evidence".into());
+                let _ = fs::write(
+                    format!("{evidence}/scan.log"),
+                    format!("investigate error={err:#}\n"),
+                );
+                std::process::exit(1);
+            }
         }
-        return;
     }
     if args.len() < 5 || args[1] != "scan" {
         eprintln!("usage: agent scan <job> <ip> <ports> [sni]");
@@ -624,7 +627,7 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn investigate(args: &[String]) -> anyhow::Result<()> {
+fn investigate(args: &[String]) -> anyhow::Result<i32> {
     let _job = args.get(2).map(String::as_str).unwrap_or("investigation");
     let ip: IpAddr = args.get(3).context("ip")?.parse()?;
     let ports: Vec<u16> = args
@@ -654,6 +657,7 @@ fn investigate(args: &[String]) -> anyhow::Result<()> {
     let mut transcript = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     let mut cookies = false;
+    let mut auth_signal = false;
 
     let login_page = direct
         .get(format!("{base}/login"))
@@ -661,15 +665,49 @@ fn investigate(args: &[String]) -> anyhow::Result<()> {
         .ok()
         .filter(|response| response.status().is_success())
         .or_else(|| direct.get(format!("{base}/")).send().ok());
+    let mut discovered = Vec::new();
     let (login_path, user_field, pass_field) = login_page
         .map(|response| {
             let body = response.text().unwrap_or_default();
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("type=password") || lower.contains("type=\"password\"") {
+                auth_signal = true;
+            }
+            for link in extract_links(&body, &base, "/") {
+                discovered.push(link);
+            }
+            for route in extract_js_routes(&body) {
+                discovered.push(route);
+            }
             let action = extract_form_action(&body).unwrap_or_else(|| "/login".into());
             let user = extract_input_name(&body, "text").unwrap_or_else(|| "username".into());
             let pass = extract_input_name(&body, "password").unwrap_or_else(|| "password".into());
             (action, user, pass)
         })
         .unwrap_or_else(|| ("/login".into(), "username".into(), "password".into()));
+    for candidate in [
+        "/app.js",
+        "/main.js",
+        "/openapi.json",
+        "/api/openapi.json",
+        "/swagger.json",
+        "/v3/api-docs",
+    ] {
+        if let Ok(response) = direct.get(format!("{base}{candidate}")).send() {
+            if response.status().is_success() {
+                let body = response.text().unwrap_or_default();
+                if candidate.ends_with(".js") {
+                    discovered.extend(extract_js_routes(&body));
+                } else if let Ok(spec) = serde_json::from_str::<Value>(&body) {
+                    if let Some(paths) = spec.get("paths").and_then(Value::as_object) {
+                        for route in paths.keys().take(40) {
+                            discovered.push(route.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(proxy) = &proxy {
         if !user_ref.is_empty() && !pass_ref.is_empty() {
@@ -720,6 +758,13 @@ fn investigate(args: &[String]) -> anyhow::Result<()> {
             }
         }
     }
+    paths.extend(discovered.into_iter().filter(|path| {
+        path.starts_with('/')
+            && path.len() < 120
+            && !path.contains('{')
+            && !path.contains('?')
+            && !path.contains("//")
+    }));
     paths.sort();
     paths.dedup();
 
@@ -742,6 +787,9 @@ fn investigate(args: &[String]) -> anyhow::Result<()> {
             continue;
         };
         let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
+            auth_signal = true;
+        }
         let body = response.text().unwrap_or_default();
         transcript.push(format!("GET {url} status={status} bytes={}", body.len()));
         results.push((path.clone(), status, body.len(), body));
@@ -832,6 +880,7 @@ fn investigate(args: &[String]) -> anyhow::Result<()> {
         "kind": "investigation",
         "target": display,
         "authenticated": cookies,
+        "auth_signal": auth_signal,
         "endpoints": results.len(),
         "findings": findings_value.len(),
     });
@@ -847,7 +896,11 @@ fn investigate(args: &[String]) -> anyhow::Result<()> {
     )?;
     fs::write(format!("{evidence}/scan.log"), transcript.join("\n") + "\n")?;
     println!("investigate-ok findings={}", findings_value.len());
-    Ok(())
+    Ok(if auth_signal && pass_ref.is_empty() {
+        42
+    } else {
+        0
+    })
 }
 
 fn extract_form_action(body: &str) -> Option<String> {

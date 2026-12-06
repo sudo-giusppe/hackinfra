@@ -415,11 +415,15 @@ static void run_investigate(const char *id, const char *host, const char *ports,
             break;
         }
     }
-    int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (unmount_evidence(out, out_len) != 0) {
         return;
     }
-    if (!ok) {
+    if (exit_code == 42) {
+        snprintf(out, out_len, "investigate-auth");
+        return;
+    }
+    if (exit_code != 0) {
         snprintf(out, out_len, "error:agent");
         return;
     }

@@ -484,6 +484,7 @@ impl Vm {
         vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("infer {prompt}")).await
     }
 
+    #[allow(dead_code)]
     pub async fn task(&self, id: &str) -> Result<String> {
         vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("task {id}")).await
     }
