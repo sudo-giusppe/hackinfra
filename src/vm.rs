@@ -427,6 +427,20 @@ impl Vm {
         vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("task {id}")).await
     }
 
+    pub async fn scan(&self, id: &str, host: &str, ports: &[u16]) -> Result<String> {
+        let ports = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        vsock_cmd(
+            &self.vsock_uds,
+            VSOCK_PORT,
+            &format!("scan {id} {host} {ports}"),
+        )
+        .await
+    }
+
     pub fn start_inference_proxy(&mut self, cfg: ProxyConfig) -> Result<Arc<TokenMeter>> {
         let handle = inference::spawn(&self.vsock_uds, cfg)?;
         let meter = handle.meter();
