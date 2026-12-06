@@ -195,6 +195,10 @@ async fn handle(
     if !session.is_empty() {
         request = request.header("cookie", session);
     }
+    let token = bearer.lock().map(|value| value.clone()).unwrap_or_default();
+    if !token.is_empty() {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
 
     let response = match request.send().await {
         Ok(response) => response,
