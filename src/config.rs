@@ -11,6 +11,7 @@ pub struct Config {
     pub evidence: PathBuf,
     pub cgroup_root: PathBuf,
     pub net_mode: String,
+    pub corpus: Option<std::sync::Arc<crate::corpus::CorpusIndex>>,
     pub providers: Vec<Provider>,
 }
 
@@ -57,6 +58,28 @@ impl Config {
         let net_mode = std::env::var("HACKINFRA_NET_MODE").unwrap_or_else(|_| "isolated".into());
         let api_key = std::env::var("INFERENCE_API_KEY").ok();
         let model = std::env::var("INFERENCE_MODEL").unwrap_or_else(|_| "mock".into());
+        let corpus_path = std::env::var("HACKINFRA_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| root.join("corpus.json"));
+        let corpus = if corpus_path.exists() {
+            match crate::corpus::CorpusIndex::load(&corpus_path) {
+                Ok(index) => {
+                    eprintln!(
+                        "corpus loaded: {} entries from {}",
+                        index.len(),
+                        corpus_path.display()
+                    );
+                    Some(std::sync::Arc::new(index))
+                }
+                Err(err) => {
+                    eprintln!("corpus disabled: {err:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let providers = std::env::var("INFERENCE_PROVIDERS")
             .unwrap_or_default()
             .split(',')
@@ -78,6 +101,7 @@ impl Config {
             evidence,
             cgroup_root,
             net_mode,
+            corpus,
             providers,
         })
     }

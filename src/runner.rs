@@ -700,6 +700,10 @@ async fn execute(
             lease_id: active.lease_id,
             epoch: active.epoch,
             secret_refs: job.secret_refs.clone(),
+            target_host: target
+                .hostname
+                .clone()
+                .unwrap_or_else(|| target.host.to_string()),
         })?)
     };
 
@@ -785,9 +789,49 @@ async fn execute(
 
     control.stage("validating");
     checkpoint(&vm, client, &active, control).await?;
-    let task_reply = cancellable(control, vm.task(&id)).await?;
+    let user_ref = job
+        .context
+        .as_ref()
+        .and_then(|context| context.values.get("username").cloned())
+        .or_else(|| {
+            job.context
+                .as_ref()
+                .and_then(|context| context.secret_refs.get("username").cloned())
+        })
+        .unwrap_or_default();
+    let pass_ref = job
+        .context
+        .as_ref()
+        .and_then(|context| context.secret_refs.get("password"))
+        .cloned()
+        .unwrap_or_default();
+    let task_reply = if !user_ref.is_empty() && !pass_ref.is_empty() {
+        let scheme = if target.ports.contains(&443) {
+            "https"
+        } else {
+            "http"
+        };
+        let proxy_ip = vm.proxy_bind_ip(cfg.base.net_mode == "shared");
+        let hostname = target.hostname.clone().unwrap_or_default();
+        cancellable(
+            control,
+            vm.investigate(
+                &id,
+                &target.host.to_string(),
+                &target.ports,
+                &hostname,
+                &proxy_ip,
+                scheme,
+                &user_ref,
+                &pass_ref,
+            ),
+        )
+        .await?
+    } else {
+        cancellable(control, vm.task(&id)).await?
+    };
     record(&mut events, &format!("task {id}"), &task_reply);
-    if !task_reply.starts_with("task-ok") {
+    if !task_reply.starts_with("task-ok") && !task_reply.starts_with("investigate-ok") {
         bail!("guest task failed: {task_reply}");
     }
     checkpoint(&vm, client, &active, control).await?;
@@ -804,6 +848,7 @@ async fn execute(
 
     let evidence_image_sha256 = evidence::sha256_file(&image)?;
     let artifacts = evidence::extract(&image, &evidence_dir.join("artifacts"))?;
+    let authenticated_findings = read_findings(&evidence_dir.join("artifacts/findings.json"));
     let guest_report = read_report(&evidence_dir.join("artifacts/report.json"));
     let report = enrich_report(guest_report, job, &target, &task_reply);
     let control_log_sha256 = evidence::write_control_log(&evidence_dir, &events)?;
@@ -891,7 +936,7 @@ async fn execute(
         sandbox,
         egress: Some(egress),
         provider_switches,
-        findings: Vec::new(),
+        findings: authenticated_findings,
     };
     upload_and_complete(
         client,

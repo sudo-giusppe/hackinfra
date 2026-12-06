@@ -1,6 +1,7 @@
 //! Hybrid scan agent: deterministic HTTP/TLS crawl + optional Mistral triage.
 //! Runs inside the guest and writes findings.json/report.json/scan.log to /evidence.
 
+use anyhow::Context;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -14,6 +15,7 @@ use url::Url;
 const AF_VSOCK: i32 = 40;
 const VMADDR_CID_HOST: u32 = 2;
 const INFERENCE_PORT: u32 = 5000;
+const CORPUS_PORT: u32 = 5001;
 const MAX_PAGES: usize = 60;
 const MAX_BODY: usize = 512 * 1024;
 
@@ -74,10 +76,49 @@ impl CorpusEntry {
     }
 }
 
-fn load_corpus() -> Vec<CorpusEntry> {
+fn load_corpus(tags: &HashSet<String>) -> Vec<CorpusEntry> {
+    let mut query = serde_json::Map::new();
+    query.insert("limit".into(), json!(8));
+    query.insert(
+        "tags".into(),
+        json!(tags.iter().cloned().collect::<Vec<_>>()),
+    );
+    query.insert("kind".into(), json!("class"));
+    if let Some(value) = vsock_json(CORPUS_PORT, &Value::Object(query)) {
+        if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+            let parsed: Vec<CorpusEntry> = entries
+                .iter()
+                .filter_map(|entry| {
+                    Some(CorpusEntry {
+                        tags: entry.get("tags")?.clone(),
+                        guidance: entry.get("guidance")?.as_str()?.to_string(),
+                        probe_paths: entry
+                            .get("probes")
+                            .and_then(Value::as_array)
+                            .map(|probes| {
+                                probes
+                                    .iter()
+                                    .filter_map(|probe| probe.get("path")?.as_str())
+                                    .filter(|path| path.starts_with('/'))
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    load_basic_corpus()
+}
+
+fn load_basic_corpus() -> Vec<CorpusEntry> {
     let paths: Vec<String> = match std::env::var("AGENT_CORPUS") {
         Ok(path) => vec![path],
-        Err(_) => vec!["/corpus.json".into(), "/corpus-basic.json".into()],
+        Err(_) => vec!["/corpus-basic.json".into(), "/corpus.json".into()],
     };
     let mut entries = Vec::new();
     for path in paths {
@@ -209,6 +250,18 @@ fn normalize_context(value: Option<&Value>) -> Option<Value> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "investigate" {
+        if let Err(err) = investigate(&args) {
+            eprintln!("agent investigate failed: {err:#}");
+            let evidence = std::env::var("AGENT_EVIDENCE").unwrap_or_else(|_| "/evidence".into());
+            let _ = fs::write(
+                format!("{evidence}/scan.log"),
+                format!("investigate error={err:#}\n"),
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() < 5 || args[1] != "scan" {
         eprintln!("usage: agent scan <job> <ip> <ports> [sni]");
         std::process::exit(2);
@@ -242,9 +295,9 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut transcript = Vec::new();
     let mut hsts_seen: HashSet<u16> = HashSet::new();
-    let corpus = load_corpus();
     let mut login_form = false;
     let mut admin_protected: Option<(u16, String)> = None;
+    let mut api_auth = false;
     let mut corpus_tags: HashSet<String> = HashSet::new();
     corpus_tags.insert("headers".into());
     corpus_tags.insert("api".into());
@@ -254,6 +307,7 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
     if ports.iter().any(|port| *port == 443 || *port == 8443) {
         corpus_tags.insert("tls".into());
     }
+    let corpus = load_corpus(&corpus_tags);
     for path in ["/api", "/login", "/admin"] {
         if let Some(entry) = corpus
             .iter()
@@ -323,8 +377,13 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
             if lower.contains("type=\"password\"") || lower.contains("type=password") {
                 login_form = true;
             }
-            if matches!(result.status, 401 | 403) && path.starts_with("/admin") {
-                admin_protected = Some((port, path.clone()));
+            if matches!(result.status, 401 | 403) {
+                if path.starts_with("/admin") {
+                    admin_protected = Some((port, path.clone()));
+                }
+                if path.starts_with("/api") {
+                    api_auth = true;
+                }
             }
             let content_type = result
                 .headers
@@ -333,8 +392,33 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
                 .unwrap_or_default();
             let forms = result.body.matches("<form").count();
             for link in extract_links(&result.body, &base, &path) {
-                if queue.len() < MAX_PAGES * 2 {
+                if queue.len() < MAX_PAGES * 3 {
                     queue.push_back(link);
+                }
+            }
+            if content_type.contains("json")
+                && (path.contains("openapi")
+                    || path.contains("swagger")
+                    || path.contains("api-docs"))
+            {
+                if let Ok(spec) = serde_json::from_str::<Value>(&result.body) {
+                    if let Some(paths) = spec.get("paths").and_then(Value::as_object) {
+                        for route in paths.keys().take(40) {
+                            if route.starts_with('/') {
+                                queue.push_back(route.clone());
+                            }
+                        }
+                        transcript.push(format!("openapi routes={}", paths.len()));
+                    }
+                }
+            }
+            if content_type.contains("javascript") || path.ends_with(".js") {
+                let routes = extract_js_routes(&result.body);
+                if !routes.is_empty() {
+                    transcript.push(format!("js routes={}", routes.len()));
+                }
+                for route in routes.into_iter().take(40) {
+                    queue.push_back(route);
                 }
             }
             pages.push(Page {
@@ -520,7 +604,9 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
         "agent": true,
         "endpoints": pages.len(),
         "findings": findings_value.len(),
+        "auth_signal": login_form || admin_protected.is_some() || api_auth,
         "corpus": corpus_tags.iter().cloned().collect::<Vec<_>>(),
+        "corpus_entries": corpus.len(),
         "simulated": false,
     });
     let evidence = std::env::var("AGENT_EVIDENCE").unwrap_or_else(|_| "/evidence".into());
@@ -536,6 +622,271 @@ fn run(ip: IpAddr, ports: &[u16], sni: Option<&str>) -> anyhow::Result<()> {
     fs::write(format!("{evidence}/scan.log"), transcript.join("\n") + "\n")?;
     println!("scan-ok findings={}", findings_value.len());
     Ok(())
+}
+
+fn investigate(args: &[String]) -> anyhow::Result<()> {
+    let _job = args.get(2).map(String::as_str).unwrap_or("investigation");
+    let ip: IpAddr = args.get(3).context("ip")?.parse()?;
+    let ports: Vec<u16> = args
+        .get(4)
+        .context("ports")?
+        .split(',')
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    let hostname = args.get(5).map(String::as_str).unwrap_or("");
+    let proxy_ip = args.get(6).map(String::as_str).unwrap_or("");
+    let scheme = args.get(7).map(String::as_str).unwrap_or("http");
+    let user_ref = args.get(8).map(String::as_str).unwrap_or("");
+    let pass_ref = args.get(9).map(String::as_str).unwrap_or("");
+    let port = ports.first().copied().unwrap_or(80);
+    let display = if hostname.is_empty() {
+        ip.to_string()
+    } else {
+        hostname.to_string()
+    };
+    let base = format!("{scheme}://{display}:{port}");
+    let direct = client_for(hostname, ip, port)?;
+    let proxy = if proxy_ip.is_empty() {
+        None
+    } else {
+        Some(format!("http://{proxy_ip}:8088"))
+    };
+    let mut transcript = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut cookies = false;
+
+    let login_page = direct
+        .get(format!("{base}/login"))
+        .send()
+        .ok()
+        .filter(|response| response.status().is_success())
+        .or_else(|| direct.get(format!("{base}/")).send().ok());
+    let (login_path, user_field, pass_field) = login_page
+        .map(|response| {
+            let body = response.text().unwrap_or_default();
+            let action = extract_form_action(&body).unwrap_or_else(|| "/login".into());
+            let user = extract_input_name(&body, "text").unwrap_or_else(|| "username".into());
+            let pass = extract_input_name(&body, "password").unwrap_or_else(|| "password".into());
+            (action, user, pass)
+        })
+        .unwrap_or_else(|| ("/login".into(), "username".into(), "password".into()));
+
+    if let Some(proxy) = &proxy {
+        if !user_ref.is_empty() && !pass_ref.is_empty() {
+            let response = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()?
+                .post(format!("{proxy}/__hackinfra/login"))
+                .json(&json!({
+                    "target": base,
+                    "login_path": login_path,
+                    "user_value": user_ref,
+                    "pass_ref": pass_ref,
+                    "user_field": user_field,
+                    "pass_field": pass_field,
+                }))
+                .send()?;
+            let value: Value = response.json().unwrap_or_else(|_| json!({"ok": false}));
+            cookies = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            transcript.push(format!("login ok={cookies}"));
+        }
+    }
+
+    let mut paths = vec![
+        "/admin".to_string(),
+        "/dashboard".to_string(),
+        "/api".to_string(),
+        "/api/v1".to_string(),
+        "/api/users/1".to_string(),
+        "/api/users/2".to_string(),
+        "/api/accounts/1".to_string(),
+        "/api/accounts/2".to_string(),
+    ];
+    if let Some(corpus) = vsock_json(
+        CORPUS_PORT,
+        &json!({"kind":"class","categories":["api"],"limit":5}),
+    ) {
+        if let Some(entries) = corpus.get("entries").and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(probes) = entry.get("probes").and_then(Value::as_array) {
+                    for probe in probes {
+                        if let Some(path) = probe.get("path").and_then(Value::as_str) {
+                            if path.starts_with('/') && !path.contains('{') && !path.contains('?') {
+                                paths.push(path.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+
+    let proxy_client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()?;
+    let mut results: Vec<(String, u16, usize, String)> = Vec::new();
+    for path in &paths {
+        let url = format!("{base}{path}");
+        let response = if let Some(proxy) = &proxy {
+            proxy_client
+                .get(format!("{proxy}/"))
+                .header("x-hackinfra-target", &url)
+                .send()
+        } else {
+            direct.get(&url).send()
+        };
+        let Ok(response) = response else {
+            transcript.push(format!("GET {url} error"));
+            continue;
+        };
+        let status = response.status().as_u16();
+        let body = response.text().unwrap_or_default();
+        transcript.push(format!("GET {url} status={status} bytes={}", body.len()));
+        results.push((path.clone(), status, body.len(), body));
+    }
+
+    if cookies {
+        let mut admin_reported = false;
+        for (path, status, bytes, body) in &results {
+            if !admin_reported
+                && *status == 200
+                && (path.starts_with("/admin") || path.starts_with("/dashboard"))
+                && !body.is_empty()
+            {
+                admin_reported = true;
+                findings.push(Finding {
+                    fingerprint: format!("auth-admin-{}", sanitize(path)),
+                    title: "Panel administrativo accesible con usuario comun".into(),
+                    severity: "high".into(),
+                    cwe: Some("CWE-285".into()),
+                    port,
+                    path: path.clone(),
+                    impact:
+                        "Un usuario autenticado sin privilegios accede a una ruta administrativa"
+                            .into(),
+                    fix_note:
+                        "Aplicar autorizacion por rol en el servidor, no solo ocultar la ruta"
+                            .into(),
+                    evidence: format!(
+                        "GET {base}{path} con sesion de usuario comun -> 200; {bytes} bytes"
+                    ),
+                    validated: true,
+                    context_request: None,
+                });
+            }
+        }
+        for pair in [
+            ("/api/users/1", "/api/users/2"),
+            ("/api/accounts/1", "/api/accounts/2"),
+        ] {
+            let a = results.iter().find(|(path, _, _, _)| path == pair.0);
+            let b = results.iter().find(|(path, _, _, _)| path == pair.1);
+            if let (Some((_, 200, size_a, body_a)), Some((_, 200, size_b, body_b))) = (a, b) {
+                if body_a != body_b && !body_a.is_empty() && !body_b.is_empty() {
+                    findings.push(Finding {
+                        fingerprint: format!("possible-idor-{}", sanitize(pair.0)),
+                        title: "Posible IDOR en recurso de usuario".into(),
+                        severity: "medium".into(),
+                        cwe: Some("CWE-639".into()),
+                        port,
+                        path: pair.0.into(),
+                        impact: "Dos identificadores distintos devuelven contenido distinto con la misma sesion".into(),
+                        fix_note: "Verificar que el recurso pertenece al usuario autenticado".into(),
+                        evidence: format!(
+                            "{} -> 200 {} bytes; {} -> 200 {} bytes",
+                            pair.0, size_a, pair.1, size_b
+                        ),
+                        validated: false,
+                        context_request: None,
+                    });
+                }
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    findings.dedup_by(|a, b| a.fingerprint == b.fingerprint);
+    let findings_value: Vec<Value> = findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "fingerprint": finding.fingerprint,
+                "title": finding.title,
+                "severity": finding.severity,
+                "cwe": finding.cwe,
+                "port": finding.port,
+                "path": finding.path,
+                "impact": finding.impact,
+                "fix_note": finding.fix_note,
+                "validation": {
+                    "status": if finding.validated { "confirmed" } else { "needs_review" },
+                    "checks": [{"name": "authenticated_probe", "status": if finding.validated { "passed" } else { "pending" }, "evidence": finding.evidence}]
+                },
+                "evidence": finding.evidence,
+            })
+        })
+        .collect();
+    let report = json!({
+        "kind": "investigation",
+        "target": display,
+        "authenticated": cookies,
+        "endpoints": results.len(),
+        "findings": findings_value.len(),
+    });
+    let evidence = std::env::var("AGENT_EVIDENCE").unwrap_or_else(|_| "/evidence".into());
+    fs::create_dir_all(&evidence)?;
+    fs::write(
+        format!("{evidence}/findings.json"),
+        serde_json::to_vec_pretty(&findings_value)?,
+    )?;
+    fs::write(
+        format!("{evidence}/report.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    fs::write(format!("{evidence}/scan.log"), transcript.join("\n") + "\n")?;
+    println!("investigate-ok findings={}", findings_value.len());
+    Ok(())
+}
+
+fn extract_form_action(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let pos = lower.find("action=")?;
+    let rest = &body[pos + 7..];
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let end = rest[1..].find(quote)?;
+        Some(rest[1..1 + end].to_string())
+    } else {
+        Some(unquoted_value(rest))
+    }
+}
+
+fn unquoted_value(rest: &str) -> String {
+    rest.split(|c: char| c.is_whitespace() || c == '>')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn extract_input_name(body: &str, kind: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let needle = format!("type=\"{kind}\"");
+    let alt = format!("type={kind}");
+    let pos = lower.find(&needle).or_else(|| lower.find(&alt))?;
+    let start = lower[..pos].rfind("<input")?;
+    let tag = &body[start..pos + needle.len().max(alt.len())];
+    let tag_lower = tag.to_ascii_lowercase();
+    let name_pos = tag_lower.find("name=")?;
+    let rest = &tag[name_pos + 5..];
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let end = rest[1..].find(quote)?;
+        Some(rest[1..1 + end].to_string())
+    } else {
+        Some(unquoted_value(rest))
+    }
 }
 
 fn client_for(host: &str, ip: IpAddr, port: u16) -> anyhow::Result<reqwest::blocking::Client> {
@@ -645,6 +996,104 @@ fn inventory_prompt(
          Usa context_request solo si necesitas credenciales o datos del operador: {{\"message\":\"...\",\"fields\":[{{\"key\":\"username\",\"label\":\"Usuario\",\"kind\":\"text\",\"required\":true}},{{\"key\":\"password\",\"label\":\"Contrasena\",\"kind\":\"secret\",\"required\":true}}]}}. \
          No inventes rutas fuera del inventario. Máximo 5 findings."
     )
+}
+
+fn vsock_json(port: u32, request: &Value) -> Option<Value> {
+    let fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let addr = SockaddrVm {
+        svm_family: AF_VSOCK as u16,
+        svm_reserved1: 0,
+        svm_port: port,
+        svm_cid: VMADDR_CID_HOST,
+        svm_flags: 0,
+        svm_zero: [0; 3],
+    };
+    let ok = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const SockaddrVm as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrVm>() as libc::socklen_t,
+        )
+    };
+    if ok != 0 {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    let timeout = libc::timeval {
+        tv_sec: 5,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &timeout as *const _ as *const _,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    let payload = format!("{}\n", serde_json::to_string(request).ok()?);
+    unsafe {
+        libc::write(fd, payload.as_ptr() as *const _, payload.len());
+    }
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut _, chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n as usize]);
+        if buf.contains(&b'\n') {
+            break;
+        }
+    }
+    unsafe { libc::close(fd) };
+    serde_json::from_slice(&buf).ok()
+}
+
+fn extract_js_routes(body: &str) -> Vec<String> {
+    let mut routes = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut current = String::new();
+    for ch in body.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    if current.starts_with('/')
+                        && current.len() < 120
+                        && !current.contains("//")
+                        && !current.contains(' ')
+                        && !current.contains('$')
+                        && !current.starts_with("/static")
+                        && ![
+                            ".js", ".css", ".png", ".jpg", ".svg", ".ico", ".woff", ".map",
+                        ]
+                        .iter()
+                        .any(|ext| current.ends_with(ext))
+                    {
+                        routes.push(current.clone());
+                    }
+                    current.clear();
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' || ch == '`' {
+                    quote = Some(ch);
+                    current.clear();
+                }
+            }
+        }
+    }
+    routes.sort();
+    routes.dedup();
+    routes
 }
 
 fn infer(prompt: &str) -> anyhow::Result<String> {

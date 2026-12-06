@@ -1,4 +1,5 @@
 mod config;
+mod corpus;
 mod evidence;
 mod inference;
 mod jail;

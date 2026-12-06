@@ -387,6 +387,45 @@ static void run_scan(const char *id, const char *host, const char *ports,
     snprintf(out, out_len, "scan-ok");
 }
 
+static void run_investigate(const char *id, const char *host, const char *ports,
+                            const char *hostname, const char *proxy,
+                            const char *scheme, const char *user_ref,
+                            const char *pass_ref, char *out, size_t out_len) {
+    if (!safe_id(id)) {
+        snprintf(out, out_len, "error:bad-id");
+        return;
+    }
+    if (mount_evidence(out, out_len) != 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(out, out_len, "error:fork:%s", strerror(errno));
+        unmount_evidence(out, out_len);
+        return;
+    }
+    if (pid == 0) {
+        execl("/agent", "agent", "investigate", id, host, ports, hostname,
+              proxy, scheme, user_ref, pass_ref, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            break;
+        }
+    }
+    int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (unmount_evidence(out, out_len) != 0) {
+        return;
+    }
+    if (!ok) {
+        snprintf(out, out_len, "error:agent");
+        return;
+    }
+    snprintf(out, out_len, "investigate-ok");
+}
+
 static void handle_command(int fd, const char *line) {
     char out[LINE_MAX_LEN];
 
@@ -412,6 +451,23 @@ static void handle_command(int fd, const char *line) {
         int n = sscanf(line + 5, "%63s %63s %255s %255s", id, host, ports, sni);
         if (n >= 3) {
             run_scan(id, host, ports, sni, out, sizeof(out));
+        } else {
+            snprintf(out, sizeof(out), "error:usage");
+        }
+    } else if (strncmp(line, "investigate ", 12) == 0) {
+        char id[64] = {0};
+        char host[64] = {0};
+        char ports[256] = {0};
+        char hostname[256] = {0};
+        char proxy[64] = {0};
+        char scheme[16] = {0};
+        char user_ref[64] = {0};
+        char pass_ref[64] = {0};
+        int n = sscanf(line + 12, "%63s %63s %255s %255s %63s %15s %63s %63s",
+                       id, host, ports, hostname, proxy, scheme, user_ref, pass_ref);
+        if (n >= 7) {
+            run_investigate(id, host, ports, hostname, proxy, scheme, user_ref,
+                            pass_ref, out, sizeof(out));
         } else {
             snprintf(out, sizeof(out), "error:usage");
         }

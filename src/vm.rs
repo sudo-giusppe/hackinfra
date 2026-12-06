@@ -44,6 +44,7 @@ pub struct Vm {
     child: Option<Child>,
     started: Option<Instant>,
     proxy: Option<inference::ProxyHandle>,
+    corpus: Option<crate::corpus::CorpusHandle>,
 }
 
 impl Vm {
@@ -81,10 +82,14 @@ impl Vm {
             child: None,
             started: None,
             proxy: None,
+            corpus: None,
         };
 
         vm.setup_netns(cfg, target).await?;
         vm.start_process(cfg)?;
+        if let Some(index) = &cfg.corpus {
+            vm.corpus = Some(crate::corpus::spawn(&vm.vsock_uds, index.clone())?);
+        }
         wait_api(&vm.api_sock).await?;
         vm.configure(evidence).await?;
         api_call(
@@ -177,6 +182,38 @@ impl Vm {
             ],
         )?;
         nsenter(pid, &["ip", "link", "set", &tap, "up"])?;
+
+        // UFW may drop host-input traffic before nftables accepts it. Insert an
+        // explicit INPUT accept for the secret proxy on the VM TAP.
+        let _ = Command::new("iptables")
+            .args([
+                "-I", "INPUT", "-i", &tap, "-p", "tcp", "--dport", "8088", "-j", "ACCEPT",
+            ])
+            .output();
+        // Let authorized target traffic pass host firewalls; the nft allowlist
+        // still drops every other destination, port and metadata request.
+        let _ = Command::new("iptables")
+            .args(["-I", "FORWARD", "-i", &tap, "-j", "ACCEPT"])
+            .output();
+        let _ = Command::new("iptables")
+            .args(["-I", "FORWARD", "-o", &tap, "-j", "ACCEPT"])
+            .output();
+        for port in &target.ports {
+            let _ = Command::new("iptables")
+                .args([
+                    "-I",
+                    "INPUT",
+                    "-i",
+                    &tap,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &port.to_string(),
+                    "-j",
+                    "ACCEPT",
+                ])
+                .output();
+        }
 
         if !shared {
             let _ = Command::new("ip").args(["link", "del", &vpeer]).output();
@@ -451,6 +488,34 @@ impl Vm {
         vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("task {id}")).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn investigate(
+        &self,
+        id: &str,
+        host: &str,
+        ports: &[u16],
+        hostname: &str,
+        proxy_ip: &str,
+        scheme: &str,
+        user_ref: &str,
+        pass_ref: &str,
+    ) -> Result<String> {
+        let ports = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        vsock_cmd_timeout(
+            &self.vsock_uds,
+            VSOCK_PORT,
+            &format!(
+                "investigate {id} {host} {ports} {hostname} {proxy_ip} {scheme} {user_ref} {pass_ref}"
+            ),
+            Duration::from_secs(240),
+        )
+        .await
+    }
+
     pub async fn scan(
         &self,
         id: &str,
@@ -501,6 +566,20 @@ impl Vm {
             .output();
         let _ = Command::new("ip")
             .args(["link", "del", &self.tap()])
+            .output();
+        let _ = Command::new("iptables")
+            .args([
+                "-D",
+                "INPUT",
+                "-i",
+                &self.tap(),
+                "-p",
+                "tcp",
+                "--dport",
+                "8088",
+                "-j",
+                "ACCEPT",
+            ])
             .output();
         let _ = Command::new("nft")
             .args([

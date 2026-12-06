@@ -154,7 +154,7 @@ pub struct JobContext {
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
-    pub secret_refs: Vec<String>,
+    pub secret_refs: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
