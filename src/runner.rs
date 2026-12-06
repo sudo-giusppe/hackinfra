@@ -829,6 +829,11 @@ async fn run_scan(
             .unwrap_or_else(|| "high".into());
         let target = Target {
             host: *host,
+            hostname: lease
+                .job
+                .target
+                .as_ref()
+                .and_then(|target| target.hostname.clone()),
             ports: ports.clone(),
             criticality,
             authorization_ref: scan.authorization_ref.clone(),
@@ -861,6 +866,14 @@ async fn run_network_scan(
     let mut vm = cancellable(control, Vm::boot(&cfg.base, &job.id, target, Some(&image))).await?;
     let boot = cancellable(control, vm.wait_ready(Duration::from_secs(15))).await?;
     record(&mut events, "ping", "pong");
+    let meter = if cfg.base.providers.is_empty() {
+        None
+    } else {
+        Some(vm.start_inference_proxy(ProxyConfig {
+            providers: cfg.base.providers.clone(),
+            budget: job.budget.max_tokens,
+        })?)
+    };
     client
         .state(&active, "RUNNING", "network scan started")
         .await?;
@@ -893,7 +906,12 @@ async fn run_network_scan(
 
     let scan_reply = cancellable(
         control,
-        vm.scan(&job.id, &target.host.to_string(), &target.ports),
+        vm.scan(
+            &job.id,
+            &target.host.to_string(),
+            &target.ports,
+            target.hostname.as_deref(),
+        ),
     )
     .await?;
     record(&mut events, &format!("scan {}", job.id), &scan_reply);
@@ -939,6 +957,9 @@ async fn run_network_scan(
             },
         ],
     };
+    let tokens_used = meter.as_ref().map(|m| m.used()).unwrap_or(0);
+    let inference_calls = u32::from(tokens_used > 0);
+    let inference_provider = cfg.base.providers.first().map(|p| p.name.clone());
     let manifest = Manifest {
         investigation_id: job.id.clone(),
         tenant_id: job.tenant_id.clone(),
@@ -957,11 +978,11 @@ async fn run_network_scan(
         evidence_image_sha256: evidence_image_sha256.clone(),
         control_log_sha256,
         tokens: TokenSummary {
-            used: 0,
+            used: tokens_used,
             budget: job.budget.max_tokens,
-            calls: 0,
+            calls: inference_calls,
             exhausted: false,
-            provider: None,
+            provider: inference_provider.clone(),
         },
         artifacts: artifacts.clone(),
         report: report.clone(),
@@ -976,10 +997,10 @@ async fn run_network_scan(
         blocked_port: true,
         blocked_port_probed: 0,
         metadata_blocked,
-        tokens_used: 0,
-        inference_calls: 0,
+        tokens_used,
+        inference_calls,
         budget_exhausted: false,
-        inference_provider: None,
+        inference_provider,
         task_reply: scan_reply,
         report,
         evidence_manifest: None,

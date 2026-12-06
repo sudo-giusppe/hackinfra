@@ -428,16 +428,24 @@ impl Vm {
         vsock_cmd(&self.vsock_uds, VSOCK_PORT, &format!("task {id}")).await
     }
 
-    pub async fn scan(&self, id: &str, host: &str, ports: &[u16]) -> Result<String> {
+    pub async fn scan(
+        &self,
+        id: &str,
+        host: &str,
+        ports: &[u16],
+        hostname: Option<&str>,
+    ) -> Result<String> {
         let ports = ports
             .iter()
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        vsock_cmd(
+        let hostname = hostname.unwrap_or("");
+        vsock_cmd_timeout(
             &self.vsock_uds,
             VSOCK_PORT,
-            &format!("scan {id} {host} {ports}"),
+            &format!("scan {id} {host} {ports} {hostname}"),
+            Duration::from_secs(180),
         )
         .await
     }
@@ -697,6 +705,10 @@ async fn api_call(
 }
 
 async fn vsock_cmd(uds: &Path, port: u32, cmd: &str) -> Result<String> {
+    vsock_cmd_timeout(uds, port, cmd, Duration::from_secs(30)).await
+}
+
+async fn vsock_cmd_timeout(uds: &Path, port: u32, cmd: &str, timeout: Duration) -> Result<String> {
     let mut stream = UnixStream::connect(uds)
         .await
         .with_context(|| format!("connect vsock UDS {}", uds.display()))?;
@@ -718,7 +730,7 @@ async fn vsock_cmd(uds: &Path, port: u32, cmd: &str) -> Result<String> {
     reader.get_mut().flush().await?;
 
     line.clear();
-    let n = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+    let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
         .await
         .context("vsock command timeout")??;
     if n == 0 {

@@ -40,6 +40,8 @@ impl JobState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Target {
     pub host: IpAddr,
+    #[serde(default)]
+    pub hostname: Option<String>,
     pub ports: Vec<u16>,
     pub criticality: String,
     pub authorization_ref: String,

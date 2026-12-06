@@ -55,6 +55,7 @@ async fn spike() -> Result<()> {
 
     let target = Target {
         host: vm::OUTER_TARGET_IP.parse()?,
+        hostname: None,
         ports: vec![8080],
         criticality: "low".into(),
         authorization_ref: "spike".into(),

@@ -45,6 +45,14 @@ else
     BUILDER="$("$CC" --version | sed -n "1p")"
 fi
 
+# Static hybrid scanner agent (Rust, rustls + webpki roots).
+echo "building static scan agent"
+cargo rustc --release --bin agent -- \
+  -C target-feature=+crt-static \
+  --remap-path-prefix "$ROOT=." >/dev/null
+cp "$ROOT/target/release/agent" "$ART/agent"
+touch -d "@$SOURCE_DATE_EPOCH" "$ART/agent"
+
 rm -f "$ART/rootfs.ext4"
 E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" mke2fs -q -F -t ext4 \
   -L rootfs \
@@ -64,12 +72,15 @@ mkdir /evidence
 mkdir /workspace
 write $ART/init /init
 set_inode_field /init mode 0100755
+write $ART/agent /agent
+set_inode_field /agent mode 0100755
 EOF
 E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" debugfs -w -f "$DEBUGFS_CMDS" "$ART/rootfs.ext4" >/dev/null 2>&1
 rm -f "$DEBUGFS_CMDS"
 
 ROOTFS_SHA="$(sha256sum "$ART/rootfs.ext4" | cut -d' ' -f1)"
 INIT_SHA="$(sha256sum "$ART/init" | cut -d' ' -f1)"
+AGENT_SHA="$(sha256sum "$ART/agent" | cut -d' ' -f1)"
 KERNEL_SHA="$(sha256sum "$ART/vmlinux-6.1.188" 2>/dev/null | cut -d' ' -f1 || true)"
 FC_SHA="$(sha256sum "$ART/release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64" 2>/dev/null | cut -d' ' -f1 || true)"
 MKE2FS_VERSION="$(mke2fs -V 2>&1 | sed -n '1s/.*mke2fs //p')"
@@ -78,6 +89,7 @@ cat > "$ART/rootfs.manifest.json" <<EOF
 {
   "rootfs_sha256": "$ROOTFS_SHA",
   "init_sha256": "$INIT_SHA",
+  "agent_sha256": "$AGENT_SHA",
   "kernel_sha256": "$KERNEL_SHA",
   "firecracker_sha256": "$FC_SHA",
   "source_date_epoch": $SOURCE_DATE_EPOCH,
