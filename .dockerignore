@@ -1,0 +1,10 @@
+target
+.artifacts
+.git
+.idea
+.DS_Store
+*.txt
+db
+docker-compose.yml
+.env
+.env.*

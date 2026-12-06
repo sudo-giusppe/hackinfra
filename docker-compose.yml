@@ -1,0 +1,72 @@
+# Entorno local de hackinfra.
+#
+#   cp .env.example .env                           # opcional: hay valores por defecto
+#   docker compose up -d postgres migrate          # Postgres + esquema (cualquier SO)
+#   docker compose --profile runner up -d runner   # solo Linux x86_64 con /dev/kvm
+#
+# El runner no usa Postgres: habla con el backend por HTTP (/internal/v1) y la
+# base es del backend. Por eso no depende del servicio postgres.
+
+name: hackinfra
+
+services:
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-16}-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hackinfra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hackinfra}
+      POSTGRES_DB: ${POSTGRES_DB:-hackinfra}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Corre `sqlx migrate run` y termina. Es idempotente: volver a correrlo no cambia nada.
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/migrate.Dockerfile
+    image: hackinfra-migrate
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-hackinfra}:${POSTGRES_PASSWORD:-hackinfra}@postgres:5432/${POSTGRES_DB:-hackinfra}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  runner:
+    profiles: ["runner"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hackinfra-runner
+    platform: linux/amd64
+    restart: unless-stopped
+    # Firecracker necesita KVM y TAP; el servidor crea network/mount namespaces,
+    # veth, reglas nftables y hace pivot_root para el jail. Sin el user namespace
+    # de los scripts (unshare -Urn), dentro del contenedor eso requiere privilegios.
+    privileged: true
+    devices:
+      - /dev/kvm:/dev/kvm
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BIND: 0.0.0.0:8080
+      HACKINFRA_WORK: /var/lib/hackinfra/work
+      HACKINFRA_EVIDENCE: /var/lib/hackinfra/evidence
+    ports:
+      - "127.0.0.1:${RUNNER_PORT:-8080}:8080"
+    volumes:
+      - runner-data:/var/lib/hackinfra
+
+volumes:
+  pgdata:
+  runner-data:
