@@ -13,6 +13,25 @@ pub struct Config {
     pub net_mode: String,
     pub corpus: Option<std::sync::Arc<crate::corpus::CorpusIndex>>,
     pub providers: Vec<Provider>,
+    pub model_scan: String,
+    pub model_investigation: String,
+}
+
+impl Config {
+    pub fn providers_for(&self, kind: crate::job::JobKind) -> Vec<Provider> {
+        let model = match kind {
+            crate::job::JobKind::Scan => &self.model_scan,
+            crate::job::JobKind::Investigation => &self.model_investigation,
+        };
+        self.providers
+            .iter()
+            .cloned()
+            .map(|mut provider| {
+                provider.model = model.clone();
+                provider
+            })
+            .collect()
+    }
 }
 
 impl Config {
@@ -58,6 +77,10 @@ impl Config {
         let net_mode = std::env::var("HACKINFRA_NET_MODE").unwrap_or_else(|_| "isolated".into());
         let api_key = std::env::var("INFERENCE_API_KEY").ok();
         let model = std::env::var("INFERENCE_MODEL").unwrap_or_else(|_| "mock".into());
+        let model_scan = std::env::var("INFERENCE_MODEL_SCAN").unwrap_or_else(|_| model.clone());
+        let model_investigation =
+            std::env::var("INFERENCE_MODEL_INVESTIGATION").unwrap_or_else(|_| model.clone());
+        eprintln!("inference models: scan={model_scan} investigation={model_investigation}");
         let corpus_path = std::env::var("HACKINFRA_CORPUS")
             .map(PathBuf::from)
             .unwrap_or_else(|_| root.join("corpus.json"));
@@ -103,6 +126,8 @@ impl Config {
             net_mode,
             corpus,
             providers,
+            model_scan,
+            model_investigation,
         })
     }
 }

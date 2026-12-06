@@ -715,7 +715,7 @@ async fn execute(
 
     if !cfg.base.providers.is_empty() {
         let meter = vm.start_inference_proxy(ProxyConfig {
-            providers: cfg.base.providers.clone(),
+            providers: cfg.base.providers_for(crate::job::JobKind::Investigation),
             budget,
         })?;
         for _ in 0..8 {
@@ -1028,7 +1028,7 @@ async fn run_network_scan(
         None
     } else {
         Some(vm.start_inference_proxy(ProxyConfig {
-            providers: cfg.base.providers.clone(),
+            providers: cfg.base.providers_for(crate::job::JobKind::Scan),
             budget: job.budget.max_tokens,
         })?)
     };
